@@ -119,6 +119,26 @@ class MarketViewModel(private val repository: MarketItemRepository) : ViewModel(
         }
     }
 
+    fun moveItemToTop(item: MarketItem, currentSortedList: List<MarketItem>) {
+        val index = currentSortedList.indexOfFirst { it.id == item.id }
+        if (index > 0) {
+            val maxTimestamp = currentSortedList.maxOfOrNull { it.timestamp } ?: System.currentTimeMillis()
+            viewModelScope.launch {
+                repository.update(item.copy(timestamp = maxTimestamp + 2000L))
+            }
+        }
+    }
+
+    fun moveItemToBottom(item: MarketItem, currentSortedList: List<MarketItem>) {
+        val index = currentSortedList.indexOfFirst { it.id == item.id }
+        if (index >= 0 && index < currentSortedList.size - 1) {
+            val minTimestamp = currentSortedList.minOfOrNull { it.timestamp } ?: System.currentTimeMillis()
+            viewModelScope.launch {
+                repository.update(item.copy(timestamp = minTimestamp - 2000L))
+            }
+        }
+    }
+
     companion object {
         val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")

@@ -1476,8 +1476,6 @@ class MainActivity : ComponentActivity() {
                     try {
                         val activity = view.context.findActivity() ?: this@MainActivity
                         val window = activity.window
-                        window.statusBarColor = android.graphics.Color.parseColor("#2563EB")
-                        window.navigationBarColor = android.graphics.Color.parseColor("#2563EB")
                         WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = false
                     } catch (e: Throwable) {
                         e.printStackTrace()
@@ -2124,7 +2122,7 @@ fun getCertificateFingerprint(context: Context, type: String): String {
 }
 
 @Composable
-fun ModernCredentialRow(label: String, value: String, context: Context, tag: String = "INFO") {
+fun ModernCredentialRow(label: String, value: String, context: Context, tag: String? = null) {
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -2139,7 +2137,7 @@ fun ModernCredentialRow(label: String, value: String, context: Context, tag: Str
         val clip = android.content.ClipData.newPlainText(label, value)
         clipboard.setPrimaryClip(clip)
         copied = true
-        Toast.makeText(context, "$label কপি করা হয়েছে! 📋", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "$label copied to clipboard! 📋", Toast.LENGTH_SHORT).show()
     }
 
     Surface(
@@ -2158,29 +2156,12 @@ fun ModernCredentialRow(label: String, value: String, context: Context, tag: Str
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(4.dp),
-                        color = Color(0xFFE2E8F0)
-                    ) {
-                        Text(
-                            text = tag,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF475569),
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                    Text(
-                        text = label,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF475569)
-                    )
-                }
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF334155)
+                )
                 Spacer(modifier = Modifier.height(3.dp))
                 SelectionContainer {
                     Text(
@@ -2659,8 +2640,8 @@ fun AppHeader(
                                                 color = Color(0xFF0F172A)
                                             )
                                             Text(
-                                                text = "ব্যক্তিগত আয়-ব্যয় ট্র্যাকার",
-                                                fontSize = 10.5.sp,
+                                                text = "Finance & Market Tracker",
+                                                fontSize = 11.sp,
                                                 color = Color(0xFF64748B)
                                             )
                                         }
@@ -2772,9 +2753,9 @@ fun AppHeader(
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(
                                                             text = if (currentUser != null) {
-                                                                currentUser.displayName ?: "সম্মানিত ব্যবহারকারী"
+                                                                currentUser.displayName ?: "User"
                                                             } else {
-                                                                "অতিথি মোড (Guest)"
+                                                                "Guest Mode"
                                                             },
                                                             fontSize = 15.sp,
                                                             fontWeight = FontWeight.Bold,
@@ -2787,7 +2768,7 @@ fun AppHeader(
                                                             text = if (currentUser != null) {
                                                                 currentUser.email ?: ""
                                                             } else {
-                                                                "ক্লাউড ব্যাকআপের জন্য লগইন করুন"
+                                                                "Local data only"
                                                             },
                                                             fontSize = 11.5.sp,
                                                             color = if (currentUser != null) Color(0xFF94A3B8) else Color(0xFF64748B),
@@ -2820,7 +2801,7 @@ fun AppHeader(
                                                                 .background(if (currentUser != null) Color(0xFF22C55E) else Color(0xFFF59E0B))
                                                         )
                                                         Text(
-                                                            text = if (currentUser != null) "Firebase Cloud • master-63" else "অফলাইন / লোকাল মোড",
+                                                            text = if (currentUser != null) "Cloud Sync Active" else "Offline / Local Mode",
                                                             fontSize = 11.sp,
                                                             fontWeight = FontWeight.Medium,
                                                             color = if (currentUser != null) Color(0xFF86EFAC) else Color(0xFF64748B)
@@ -2829,8 +2810,8 @@ fun AppHeader(
 
                                                     if (currentUser == null) {
                                                         Text(
-                                                            text = "লগইন করুন →",
-                                                            fontSize = 11.sp,
+                                                            text = "Sign In →",
+                                                            fontSize = 11.5.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = Color(0xFF2563EB),
                                                             modifier = Modifier.clickable {
@@ -2844,17 +2825,19 @@ fun AppHeader(
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(18.dp))
+                                    Spacer(modifier = Modifier.height(16.dp))
 
-                                    // 3. DATA & CLOUD MANAGEMENT SECTION
+                                    // 3. DATA & STORAGE SECTION
                                     Text(
-                                        text = "ক্লাউড ও ব্যাকআপ ব্যবস্থাপনা ☁️",
+                                        text = "Data & Storage",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color(0xFF475569),
                                         letterSpacing = 0.5.sp,
                                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
                                     )
+
+                                    val drawerTrashItems by viewModel.trashItems.collectAsState()
 
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
@@ -2868,32 +2851,32 @@ fun AppHeader(
                                                 .padding(4.dp)
                                         ) {
                                             DrawerActionTile(
-                                                title = "ক্লাউডে ব্যাকআপ (Push)",
-                                                subtitle = "আপনার সব হিসাব ক্লাউডে নিরাপদ রাখুন",
+                                                title = "Backup to Cloud",
+                                                subtitle = "Save records to your Google account",
                                                 icon = Icons.Default.CloudUpload,
                                                 iconTint = Color(0xFF2563EB),
                                                 iconBgColor = Color(0xFFEFF6FF)
                                             ) {
                                                 closeDrawer()
                                                 if (currentUser != null) {
-                                                    Toast.makeText(context, "ক্লাউডে ডাটা পাঠানো হচ্ছে... ☁️", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, "Saving data to cloud... ☁️", Toast.LENGTH_SHORT).show()
                                                     viewModel.pushDataToCloud(showToast = true) { success, errorMsg ->
                                                         if (success) {
-                                                            Toast.makeText(context, "ডাটা সফলভাবে ক্লাউডে সেভ হয়েছে! 🎉", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(context, "Data saved to cloud! 🎉", Toast.LENGTH_SHORT).show()
                                                         } else if (errorMsg != null) {
-                                                            Toast.makeText(context, "ক্লাউড পুশ ব্যর্থ: $errorMsg", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(context, "Cloud backup failed: $errorMsg", Toast.LENGTH_SHORT).show()
                                                         }
                                                     }
                                                 } else {
-                                                    Toast.makeText(context, "পুশ করার আগে গুগল দিয়ে লগইন করুন", Toast.LENGTH_LONG).show()
+                                                    Toast.makeText(context, "Please sign in with Google to backup data", Toast.LENGTH_LONG).show()
                                                 }
                                             }
 
                                             HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
 
                                             DrawerActionTile(
-                                                title = "ক্লাউড সিঙ্ক রিফ্রেশ (Sync)",
-                                                subtitle = "ক্লাউড থেকে পূর্বের হিসাব ফিরিয়ে আনুন",
+                                                title = "Restore from Cloud",
+                                                subtitle = "Download saved records from cloud",
                                                 icon = Icons.Default.Sync,
                                                 iconTint = Color(0xFF0D9488),
                                                 iconBgColor = Color(0xFFF0FDFA)
@@ -2901,17 +2884,17 @@ fun AppHeader(
                                                 closeDrawer()
                                                 if (currentUser != null) {
                                                     viewModel.syncFromCloud(currentUser.uid)
-                                                    Toast.makeText(context, "ক্লাউড থেকে ডাটা সিঙ্ক হচ্ছে... 🔄", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, "Syncing data from cloud... 🔄", Toast.LENGTH_SHORT).show()
                                                 } else {
-                                                    Toast.makeText(context, "সিঙ্ক করার আগে গুগল দিয়ে লগইন করুন", Toast.LENGTH_LONG).show()
+                                                    Toast.makeText(context, "Please sign in with Google to sync data", Toast.LENGTH_LONG).show()
                                                 }
                                             }
 
                                             HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
 
                                             DrawerActionTile(
-                                                title = "লোকাল JSON ব্যাকআপ",
-                                                subtitle = "হিসাবের ফাইল সংরক্ষণ বা শেয়ার করুন",
+                                                title = "Export JSON Backup",
+                                                subtitle = "Save offline backup file to device",
                                                 icon = Icons.Default.Backup,
                                                 iconTint = Color(0xFF4F46E5),
                                                 iconBgColor = Color(0xFFEEF2FF)
@@ -2923,8 +2906,8 @@ fun AppHeader(
                                             HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
 
                                             DrawerActionTile(
-                                                title = "লোকাল JSON রিস্টোর",
-                                                subtitle = "ব্যাকআপ ফাইল থেকে হিসাব রিস্টোর করুন",
+                                                title = "Import JSON Backup",
+                                                subtitle = "Restore data from a backup file",
                                                 icon = Icons.Default.Restore,
                                                 iconTint = Color(0xFF059669),
                                                 iconBgColor = Color(0xFFECFDF5)
@@ -2932,178 +2915,96 @@ fun AppHeader(
                                                 closeDrawer()
                                                 onRestoreClick()
                                             }
-                                        }
-                                    }
 
-                                    Spacer(modifier = Modifier.height(16.dp))
+                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
 
-                                    // 4. TRASH / RECYCLE BIN
-                                    Text(
-                                        text = "অতিরিক্ত টুলস 🗂️",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF475569),
-                                        letterSpacing = 0.5.sp,
-                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
-                                    )
-
-                                    val drawerTrashItems by viewModel.trashItems.collectAsState()
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = Color.White,
-                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(4.dp)
-                                        ) {
                                             DrawerActionTile(
-                                                title = "রিসাইকেল বিন (Trash)",
-                                                subtitle = "মুছে ফেলা হিসাব ও বাজার তালিকা দেখুন",
+                                                title = "Recycle Bin",
+                                                subtitle = "View and restore deleted items",
                                                 icon = Icons.Default.Delete,
                                                 iconTint = Color(0xFFE11D48),
                                                 iconBgColor = Color(0xFFFFF1F2),
-                                                badgeText = if (drawerTrashItems.isNotEmpty()) "${drawerTrashItems.size}টি" else null
+                                                badgeText = if (drawerTrashItems.isNotEmpty()) "${drawerTrashItems.size}" else null
                                             ) {
                                                 closeDrawer()
                                                 onOpenTrashClick()
                                             }
+
+                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
+
+                                            DrawerActionTile(
+                                                title = "Firebase & App Info",
+                                                subtitle = if (showCredentials) "Tap to hide details" else "SHA-1, SHA-256, Package Name",
+                                                icon = Icons.Default.Key,
+                                                iconTint = Color(0xFFD97706),
+                                                iconBgColor = Color(0xFFFEF3C7)
+                                            ) {
+                                                showCredentials = !showCredentials
+                                            }
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(16.dp))
-
-                                    // 5. COLLAPSIBLE CREDENTIALS CARD
-                                    Text(
-                                        text = "ডেভেলপার ও টেকনিক্যাল তথ্য 🛠️",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF475569),
-                                        letterSpacing = 0.5.sp,
-                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
-                                    )
-
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = Color.White,
-                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                                        modifier = Modifier.fillMaxWidth()
+                                    AnimatedVisibility(
+                                        visible = showCredentials,
+                                        enter = expandVertically() + fadeIn(),
+                                        exit = shrinkVertically() + fadeOut()
                                     ) {
-                                        Column(
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = Color.White,
+                                            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(14.dp)
+                                                .padding(top = 10.dp)
                                         ) {
-                                            Row(
+                                            Column(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clickable(
-                                                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                                                        indication = null
-                                                    ) { showCredentials = !showCredentials },
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
+                                                    .padding(14.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(32.dp)
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(Color(0xFFFEF3C7)),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Default.Key,
-                                                            contentDescription = null,
-                                                            tint = Color(0xFFD97706),
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                    Column {
-                                                        Text(
-                                                            text = "ফায়ারবেস ও ডেভেলপার তথ্য 🔑",
-                                                            fontSize = 13.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = Color(0xFF1E293B)
-                                                        )
-                                                        Text(
-                                                            text = if (showCredentials) "লুকাতে ট্যাপ করুন" else "কপি করতে বিস্তার করুন",
-                                                            fontSize = 11.sp,
-                                                            color = Color(0xFF64748B)
-                                                        )
-                                                    }
-                                                }
-
-                                                IconButton(
-                                                    onClick = { showCredentials = !showCredentials },
-                                                    modifier = Modifier.size(32.dp)
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
                                                     Icon(
-                                                        imageVector = if (showCredentials) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                                        contentDescription = if (showCredentials) "সংকোচন করুন" else "বিস্তার করুন",
-                                                        tint = Color(0xFF64748B)
+                                                        imageVector = Icons.Default.Info,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF2563EB),
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Tap any field to copy to clipboard",
+                                                        fontSize = 11.5.sp,
+                                                        color = Color(0xFF2563EB),
+                                                        fontWeight = FontWeight.Medium
                                                     )
                                                 }
-                                            }
 
-                                            AnimatedVisibility(
-                                                visible = showCredentials,
-                                                enter = expandVertically() + fadeIn(),
-                                                exit = shrinkVertically() + fadeOut()
-                                            ) {
-                                                Column(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(top = 14.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                                ) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        color = Color(0xFFEFF6FF),
-                                                        modifier = Modifier.fillMaxWidth()
-                                                    ) {
-                                                        Text(
-                                                            text = "💡 যেকোনো তথ্যে ট্যাপ করে তাৎক্ষণিক কপি করতে পারেন।",
-                                                            fontSize = 11.sp,
-                                                            color = Color(0xFF1D4ED8),
-                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                                        )
-                                                    }
+                                                val packageName = context.packageName
+                                                val sha1 = remember { getCertificateFingerprint(context, "SHA-1") }
+                                                val sha256 = remember { getCertificateFingerprint(context, "SHA-256") }
 
-                                                    val packageName = context.packageName
-                                                    val sha1 = remember { getCertificateFingerprint(context, "SHA-1") }
-                                                    val sha256 = remember { getCertificateFingerprint(context, "SHA-256") }
-
-                                                    ModernCredentialRow(
-                                                        label = "Package Name",
-                                                        value = packageName,
-                                                        context = context,
-                                                        tag = "PACKAGE"
-                                                    )
-                                                    ModernCredentialRow(
-                                                        label = "Firebase Project ID",
-                                                        value = "master-63",
-                                                        context = context,
-                                                        tag = "PROJECT"
-                                                    )
-                                                    ModernCredentialRow(
-                                                        label = "SHA-1 Fingerprint",
-                                                        value = sha1,
-                                                        context = context,
-                                                        tag = "SHA-1"
-                                                    )
-                                                    ModernCredentialRow(
-                                                        label = "SHA-256 Fingerprint",
-                                                        value = sha256,
-                                                        context = context,
-                                                        tag = "SHA-256"
-                                                    )
-                                                }
+                                                ModernCredentialRow(
+                                                    label = "Package Name",
+                                                    value = packageName,
+                                                    context = context
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "SHA-1 Fingerprint",
+                                                    value = sha1,
+                                                    context = context
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "SHA-256 Fingerprint",
+                                                    value = sha256,
+                                                    context = context
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "Firebase Project ID",
+                                                    value = "master-63",
+                                                    context = context
+                                                )
                                             }
                                         }
                                     }
@@ -3111,7 +3012,7 @@ fun AppHeader(
                                     Spacer(modifier = Modifier.height(16.dp))
                                 }
 
-                                // 6. BOTTOM LOGIN / LOGOUT & VERSION FOOTER
+                                // 4. BOTTOM LOGIN / LOGOUT & VERSION FOOTER
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     color = Color.White,
@@ -3136,7 +3037,7 @@ fun AppHeader(
                                                             } catch (e: Throwable) {
                                                                 android.util.Log.e("Auth", "Failed to clear credential state", e)
                                                             }
-                                                            Toast.makeText(context, "লগআউট করা হয়েছে এবং লোকাল ডাটা ক্লিয়ার করা হয়েছে।", Toast.LENGTH_LONG).show()
+                                                            Toast.makeText(context, "Signed out successfully.", Toast.LENGTH_LONG).show()
                                                         }
                                                     }
                                                 } else {
@@ -3161,7 +3062,7 @@ fun AppHeader(
                                                 )
                                                 Spacer(modifier = Modifier.width(10.dp))
                                                 Text(
-                                                    text = "সাইন ইন করা হচ্ছে...",
+                                                    text = "Signing in...",
                                                     color = Color.White,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.Bold
@@ -3178,7 +3079,7 @@ fun AppHeader(
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Text(
-                                                        text = if (currentUser != null) "লগআউট করুন" else "গুগল দিয়ে সাইন ইন (Google Sign-In)",
+                                                        text = if (currentUser != null) "Sign Out" else "Sign in with Google",
                                                         color = Color.White,
                                                         fontSize = 14.sp,
                                                         fontWeight = FontWeight.Bold
@@ -3189,7 +3090,7 @@ fun AppHeader(
 
                                         Spacer(modifier = Modifier.height(8.dp))
                                         Text(
-                                            text = "Meneger v2.0 • ব্যক্তিগত হিসাব খাতা",
+                                            text = "Meneger 2.0 • Personal Finance Manager",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = Color(0xFF94A3B8)

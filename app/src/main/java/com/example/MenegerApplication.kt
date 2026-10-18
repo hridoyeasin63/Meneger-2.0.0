@@ -13,11 +13,15 @@ class MenegerApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        val app = initFirebase(this)
-        if (app != null) {
-            Log.i(TAG, "Meneger 2.0 Firebase initialized successfully in Application onCreate: ${app.name}")
-        } else {
-            Log.w(TAG, "Meneger 2.0 Firebase could not be initialized in Application onCreate.")
+        try {
+            val app = initFirebase(this)
+            if (app != null) {
+                Log.i(TAG, "Meneger 2.0 Firebase initialized successfully in Application onCreate: ${app.name}")
+            } else {
+                Log.w(TAG, "Meneger 2.0 Firebase could not be initialized in Application onCreate.")
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Error in MenegerApplication.onCreate", t)
         }
     }
 
@@ -103,22 +107,22 @@ class MenegerApplication : Application() {
                 val options = builder.build()
                 val explicitApp = try {
                     FirebaseApp.initializeApp(appContext, options)
-                } catch (ise: IllegalStateException) {
+                } catch (t: Throwable) {
                     // Already initialized concurrently or default app name already registered
                     FirebaseApp.getApps(appContext).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
-                        ?: FirebaseApp.getInstance()
+                        ?: try { FirebaseApp.getInstance() } catch (_: Throwable) { null }
                 }
 
                 Log.i(TAG, "FirebaseApp explicitly initialized with project: $projectId (appId: $appId)")
                 return explicitApp
             } catch (e: Throwable) {
                 Log.e(TAG, "Exception during FirebaseApp initialization: ${e.message}", e)
-                return null
+                return try { FirebaseApp.getInstance() } catch (_: Throwable) { null }
             }
         }
 
         fun getFirebaseAppSafe(context: Context? = null): FirebaseApp? {
-            val ctx = context?.applicationContext ?: instance ?: return null
+            val ctx = context?.applicationContext ?: instance ?: return try { FirebaseApp.getInstance() } catch (_: Throwable) { null }
             return try {
                 val existingApp = FirebaseApp.getApps(ctx).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
                 existingApp ?: initFirebase(ctx)
@@ -130,39 +134,50 @@ class MenegerApplication : Application() {
 
         fun getFirebaseAuthSafe(context: Context? = null): FirebaseAuth? {
             return try {
-                val ctx = context?.applicationContext ?: instance ?: return null
-                val app = getFirebaseAppSafe(ctx) ?: return null
-                FirebaseAuth.getInstance(app)
+                val ctx = context?.applicationContext ?: instance
+                val app = if (ctx != null) getFirebaseAppSafe(ctx) else try { FirebaseApp.getInstance() } catch (_: Throwable) { null }
+                if (app != null) {
+                    FirebaseAuth.getInstance(app)
+                } else {
+                    FirebaseAuth.getInstance()
+                }
             } catch (e: Throwable) {
                 Log.w(TAG, "FirebaseAuth unavailable: ${e.message}")
-                null
+                try { FirebaseAuth.getInstance() } catch (_: Throwable) { null }
             }
         }
 
         fun getFirebaseFirestoreSafe(context: Context? = null): FirebaseFirestore? {
             return try {
-                val ctx = context?.applicationContext ?: instance ?: return null
-                val app = getFirebaseAppSafe(ctx) ?: return null
-                val dbId = try {
-                    val id = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
-                    val resolvedId = if (id != 0) id else ctx.resources.getIdentifier("firestore_database_id", "string", "com.example")
-                    if (resolvedId != 0) ctx.getString(resolvedId) else null
-                } catch (_: Exception) {
-                    null
-                }
-                if (!dbId.isNullOrBlank() && dbId != "(default)") {
+                val ctx = context?.applicationContext ?: instance
+                val app = if (ctx != null) getFirebaseAppSafe(ctx) else try { FirebaseApp.getInstance() } catch (_: Throwable) { null }
+                val dbId = if (ctx != null) {
                     try {
-                        FirebaseFirestore.getInstance(app, dbId)
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Named database $dbId unavailable, falling back to default: ${t.message}")
+                        val id = ctx.resources.getIdentifier("firestore_database_id", "string", ctx.packageName)
+                        val resolvedId = if (id != 0) id else ctx.resources.getIdentifier("firestore_database_id", "string", "com.example")
+                        if (resolvedId != 0) ctx.getString(resolvedId) else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else null
+
+                if (app != null) {
+                    if (!dbId.isNullOrBlank() && dbId != "(default)") {
+                        try {
+                            FirebaseFirestore.getInstance(app, dbId)
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Named database $dbId unavailable, falling back to default: ${t.message}")
+                            FirebaseFirestore.getInstance(app)
+                        }
+                    } else {
                         FirebaseFirestore.getInstance(app)
                     }
                 } else {
-                    FirebaseFirestore.getInstance(app)
+                    FirebaseFirestore.getInstance()
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "FirebaseFirestore unavailable: ${e.message}")
-                null
+                try { FirebaseFirestore.getInstance() } catch (_: Throwable) { null }
             }
         }
 

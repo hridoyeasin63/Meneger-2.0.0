@@ -518,6 +518,12 @@ fun MarketApp(
                         onMoveDown = {
                             viewModel.moveItemDown(item, sortedItems)
                         },
+                        onMoveToTop = {
+                            viewModel.moveItemToTop(item, sortedItems)
+                        },
+                        onMoveToBottom = {
+                            viewModel.moveItemToBottom(item, sortedItems)
+                        },
                         modifier = Modifier.animateItemPlacement(
                             animationSpec = spring(
                                 dampingRatio = Spring.DampingRatioLowBouncy,
@@ -1168,6 +1174,8 @@ fun MarketItemRow(
     canMoveDown: Boolean = false,
     onMoveUp: () -> Unit = {},
     onMoveDown: () -> Unit = {},
+    onMoveToTop: () -> Unit = {},
+    onMoveToBottom: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Key remember block on both item.id and item.actualPrice to stay in perfect sync with edits
@@ -1469,43 +1477,89 @@ fun MarketItemRow(
                     }
                 }
 
-                // Up / Down reorder controls (only shown when isReorderMode is toggled on)
+                // Reorder controls: Move to Top, Move Up, Move Down, Move to Bottom (shown in reorder mode)
                 if (isReorderMode && !isSelectionMode) {
-                    Column(
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(start = 6.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(start = 4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
-                                .clickable(enabled = canMoveUp) { onMoveUp() },
-                            contentAlignment = Alignment.Center
+                        // Left column: Move to Top & Move to Bottom (Jump actions)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowUp,
-                                contentDescription = "Move Up",
-                                tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
-                                modifier = Modifier.size(24.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .clickable(enabled = canMoveUp) { onMoveToTop() }
+                                    .testTag("move_to_top_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardDoubleArrowUp,
+                                    contentDescription = "Move to Top",
+                                    tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .clickable(enabled = canMoveDown) { onMoveToBottom() }
+                                    .testTag("move_to_bottom_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardDoubleArrowDown,
+                                    contentDescription = "Move to Bottom",
+                                    tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
-                                .clickable(enabled = canMoveDown) { onMoveDown() },
-                            contentAlignment = Alignment.Center
+
+                        // Right column: Move Up & Move Down (Step actions)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
-                                contentDescription = "Move Down",
-                                tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
-                                modifier = Modifier.size(24.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .clickable(enabled = canMoveUp) { onMoveUp() }
+                                    .testTag("move_up_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowUp,
+                                    contentDescription = "Move Up",
+                                    tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .clickable(enabled = canMoveDown) { onMoveDown() }
+                                    .testTag("move_down_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Move Down",
+                                    tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
