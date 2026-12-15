@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -29,7 +32,7 @@ import com.example.data.local.entity.CategoryEntity
 import com.example.ui.components.AddEditCategoryDialog
 import com.example.ui.components.ConfirmationDialog
 import com.example.ui.components.EmptyStateView
-import com.example.ui.theme.CategoryColors
+import com.example.ui.theme.*
 import com.example.ui.viewmodel.ExpenseViewModel
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -57,6 +60,7 @@ fun CategoryScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text("Categories", fontWeight = FontWeight.Bold) },
@@ -68,7 +72,9 @@ fun CategoryScreen(
                     }
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = PrimaryBlue,
+                    titleContentColor = Color.White,
+                    navigationIconContentColor = Color.White
                 )
             )
         },
@@ -77,16 +83,20 @@ fun CategoryScreen(
                 onClick = { showAddDialog = true },
                 icon = { Icon(Icons.Default.Add, contentDescription = "Create Category") },
                 text = { Text("New Category", fontWeight = FontWeight.Bold) },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+                containerColor = FabContainerColor,
+                contentColor = FabContentColor,
+                elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.testTag("add_category_fab")
+                modifier = Modifier
+                    .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
+                    .testTag("add_category_fab")
             )
         }
     ) { padding ->
         Column(
             modifier = modifier
                 .fillMaxSize()
+                .background(AppCanvasBrush)
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
@@ -142,6 +152,7 @@ fun CategoryScreen(
                                 ),
                             shape = RoundedCornerShape(18.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, CardBorderSky),
                             elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                         ) {
                             Column(

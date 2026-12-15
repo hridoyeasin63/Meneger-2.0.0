@@ -6,6 +6,9 @@ import com.example.data.MarketItem
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -34,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -43,6 +47,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import com.example.ui.components.MiniCalculatorDialog
+import com.example.ui.components.heroWaveBackground
+import com.example.ui.theme.*
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -56,12 +64,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.room.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -249,7 +261,8 @@ class FinanceViewModel(
     val categoryDao: com.example.data.local.dao.CategoryDao? = null,
     val expenseDao: com.example.data.local.dao.ExpenseDao? = null,
     val userPreferencesRepository: UserPreferencesRepository? = null,
-    val firestoreSyncRepository: FirestoreSyncRepository? = null
+    val firestoreSyncRepository: FirestoreSyncRepository? = null,
+    private val appContext: Context? = null
 ) : ViewModel() {
     val profile = dao.getProfileFlow()
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -533,14 +546,55 @@ class FinanceViewModel(
     var isCloudSyncError by mutableStateOf(false)
     var lastCloudSyncTimeMs by mutableStateOf<Long?>(null)
     var cloudToastEvent by mutableStateOf<Pair<Long, String>?>(null)
-    var pendingCloudConflictJson by mutableStateOf<String?>(null)
 
     val isLocalDataLoadedState = MutableStateFlow(false)
 
     private val syncMutex = Mutex()
     @Volatile private var isRestoringOrSyncing = false
     @Volatile private var syncedCloudUid: String? = null
+    @Volatile private var syncInProgressUid: String? = null
+    @Volatile private var lastObservedAuthUid: String? = null
     private var debouncedPushJob: Job? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private val syncPrefs by lazy {
+        appContext?.getSharedPreferences("cloud_sync_state", Context.MODE_PRIVATE)
+    }
+
+    private fun sha256Hex(input: String): String {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            digest.joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            input.hashCode().toString()
+        }
+    }
+
+    private fun isPendingPush(uid: String): Boolean =
+        syncPrefs?.getBoolean("pending_push_$uid", false) == true
+
+    private fun setPendingPush(uid: String, pending: Boolean) {
+        syncPrefs?.edit()?.putBoolean("pending_push_$uid", pending)?.apply()
+    }
+
+    private fun getLastSyncedHash(uid: String): String =
+        syncPrefs?.getString("last_synced_hash_$uid", "") ?: ""
+
+    private fun setLastSyncedHash(uid: String, hash: String) {
+        syncPrefs?.edit()?.putString("last_synced_hash_$uid", hash)?.apply()
+    }
+
+    private fun isPendingSignInRestore(uid: String): Boolean =
+        syncPrefs?.getBoolean("pending_sign_in_restore_$uid", false) == true
+
+    private fun setPendingSignInRestore(uid: String, pending: Boolean) {
+        syncPrefs?.edit()?.putBoolean("pending_sign_in_restore_$uid", pending)?.apply()
+    }
+
+    private fun syncScope(): CoroutineScope {
+        return com.example.MenegerApplication.getAppInstance()?.applicationScope ?: viewModelScope
+    }
 
     private fun emitCloudToast(message: String) {
         cloudToastEvent = System.currentTimeMillis() to message
@@ -574,6 +628,9 @@ class FinanceViewModel(
     }
 
     init {
+        val startupUser = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
+        lastObservedAuthUid = startupUser?.uid
+
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 // Purge old trash first
@@ -591,11 +648,10 @@ class FinanceViewModel(
                     }
                 }
 
-                // If user is already signed in on startup, await cloud sync BEFORE enabling auto-push
-                val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
-                if (user != null) {
+                // If user is already signed in on startup, settle cloud sync quietly BEFORE enabling change observer
+                if (startupUser != null) {
                     performSyncFromCloud(
-                        uid = user.uid,
+                        uid = startupUser.uid,
                         isManualRestore = false,
                         fromSignIn = false,
                         onComplete = null
@@ -610,7 +666,7 @@ class FinanceViewModel(
             }
         }
 
-        // Observe local database changes and schedule debounced cloud backup ONLY after cloud sync for active user completed
+        // Observe ALL local database & preferences changes and push immediately to cloud
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val dbChanges = combine(
@@ -632,8 +688,19 @@ class FinanceViewModel(
                     if (loaded) changeTime else 0L
                 }.collect { time ->
                     val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
-                    if (time > 0L && user != null && !isRestoringOrSyncing && syncedCloudUid == user.uid) {
-                        scheduleCloudPush()
+                    if (time > 0L && user != null && !isRestoringOrSyncing) {
+                        if (isPendingSignInRestore(user.uid)) {
+                            return@collect
+                        }
+                        val localJson = generateBackupJsonFromDb(pretty = false)
+                        if (localJson.isNotEmpty()) {
+                            val localHash = sha256Hex(localJson)
+                            val lastHash = getLastSyncedHash(user.uid)
+                            if (localHash != lastHash || isPendingPush(user.uid)) {
+                                setPendingPush(user.uid, true)
+                                scheduleCloudPush()
+                            }
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -643,17 +710,19 @@ class FinanceViewModel(
             }
         }
 
-        // Listen for Firebase Auth changes
+        // Listen for Firebase Auth transitions (sign-in / sign-out / account switch only)
         try {
             com.example.MenegerApplication.getFirebaseAuthSafe()?.addAuthStateListener { auth ->
                 try {
                     val user = auth.currentUser
                     currentUserState = user
                     if (user != null) {
-                        if (syncedCloudUid != user.uid) {
-                            syncFromCloud(user.uid, isManualRestore = false, fromSignIn = true)
+                        if (user.uid != lastObservedAuthUid) {
+                            lastObservedAuthUid = user.uid
+                            onUserAuthenticated(user.uid)
                         }
                     } else {
+                        lastObservedAuthUid = null
                         syncedCloudUid = null
                         cloudSyncStatusMessage = null
                         isCloudSyncError = false
@@ -665,38 +734,98 @@ class FinanceViewModel(
         } catch (e: Throwable) {
             e.printStackTrace()
         }
+
+        // Register ConnectivityManager callback so any offline edits push automatically when internet returns
+        try {
+            val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        flushPendingCloudSync(fromBackground = false)
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    cm.registerDefaultNetworkCallback(callback)
+                    connectivityManager = cm
+                    networkCallback = callback
+                }
+            }
+        } catch (_: Throwable) {
+            // Safely ignore if unavailable in test or restricted environment
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            val cm = connectivityManager
+            val cb = networkCallback
+            if (cm != null && cb != null) {
+                cm.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun flushPendingCloudSync(fromBackground: Boolean = false) {
+        val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null } ?: return
+        if (isRestoringOrSyncing) return
+        if (isPendingSignInRestore(user.uid)) {
+            if (!fromBackground && syncInProgressUid != user.uid) {
+                syncInProgressUid = user.uid
+                syncFromCloud(user.uid, isManualRestore = false, fromSignIn = false)
+            }
+            return
+        }
+        val hasScheduled = debouncedPushJob?.isActive == true
+        if (hasScheduled || isPendingPush(user.uid) || fromBackground) {
+            if (fromBackground && (hasScheduled || isPendingPush(user.uid))) {
+                debouncedPushJob?.cancel()
+                syncScope().launch {
+                    pushDataToCloudInternal(isAutoPush = true, forcePush = false, onComplete = null)
+                }
+            } else if (!fromBackground && isPendingPush(user.uid)) {
+                debouncedPushJob?.cancel()
+                syncScope().launch {
+                    pushDataToCloudInternal(isAutoPush = true, forcePush = false, onComplete = null)
+                }
+            }
+        }
     }
 
     private fun scheduleCloudPush() {
         debouncedPushJob?.cancel()
-        debouncedPushJob = viewModelScope.launch(Dispatchers.IO) {
-            delay(1200L)
-            pushDataToCloudInternal(isAutoPush = true, onComplete = null)
+        debouncedPushJob = syncScope().launch {
+            delay(350L)
+            pushDataToCloudInternal(isAutoPush = true, forcePush = false, onComplete = null)
         }
     }
 
+    @Synchronized
     fun onUserAuthenticated(uid: String) {
-        if (syncedCloudUid != uid) {
-            syncFromCloud(uid, isManualRestore = false, fromSignIn = true)
-        }
+        lastObservedAuthUid = uid
+        if (syncInProgressUid == uid) return
+        syncInProgressUid = uid
+        setPendingSignInRestore(uid, true)
+        syncFromCloud(uid, isManualRestore = false, fromSignIn = true)
     }
 
     fun pushDataToCloud(showToast: Boolean = false, onComplete: ((Boolean, String?) -> Unit)? = null) {
+        val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
         if (showToast || onComplete != null) {
             debouncedPushJob?.cancel()
-            viewModelScope.launch(Dispatchers.IO) {
-                pushDataToCloudInternal(isAutoPush = false, onComplete = onComplete)
+            syncScope().launch {
+                pushDataToCloudInternal(isAutoPush = false, forcePush = true, onComplete = onComplete)
             }
-        } else {
-            val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
-            if (user != null && isLocalDataLoadedState.value && !isRestoringOrSyncing && syncedCloudUid == user.uid) {
-                scheduleCloudPush()
-            }
+        } else if (user != null && isLocalDataLoadedState.value && !isRestoringOrSyncing && !isPendingSignInRestore(user.uid)) {
+            setPendingPush(user.uid, true)
+            scheduleCloudPush()
         }
     }
 
     private suspend fun pushDataToCloudInternal(
         isAutoPush: Boolean,
+        forcePush: Boolean,
         onComplete: ((Boolean, String?) -> Unit)?
     ) {
         syncMutex.withLock {
@@ -711,7 +840,7 @@ class FinanceViewModel(
                 if (isRestoringOrSyncing) {
                     return
                 }
-                if (isAutoPush && syncedCloudUid != user.uid) {
+                if (isAutoPush && isPendingSignInRestore(user.uid)) {
                     return
                 }
 
@@ -723,6 +852,14 @@ class FinanceViewModel(
                     return
                 }
 
+                val jsonHash = sha256Hex(json)
+                if (!forcePush && isAutoPush && jsonHash == getLastSyncedHash(user.uid) && !isPendingPush(user.uid)) {
+                    syncedCloudUid = user.uid
+                    return
+                }
+
+                setPendingPush(user.uid, true)
+
                 withContext(Dispatchers.Main) {
                     isPushingToCloud = true
                     isCloudSyncError = false
@@ -731,19 +868,33 @@ class FinanceViewModel(
 
                 val repo = firestoreSyncRepository
                 if (repo != null) {
-                    val result = repo.pushUserData(json)
-                    withContext(Dispatchers.Main) {
-                        isPushingToCloud = false
-                        if (result.isSuccess) {
-                            syncedCloudUid = user.uid
+                    val result = withContext(NonCancellable) {
+                        repo.pushUserData(json)
+                    }
+                    if (result.isSuccess) {
+                        val latestJsonAfterPush = generateBackupJsonFromDb(pretty = false)
+                        val latestHashAfterPush = if (latestJsonAfterPush.isNotEmpty()) sha256Hex(latestJsonAfterPush) else jsonHash
+                        setLastSyncedHash(user.uid, jsonHash)
+                        val changedDuringPush = latestHashAfterPush != jsonHash
+                        setPendingPush(user.uid, changedDuringPush)
+                        syncedCloudUid = user.uid
+                        withContext(Dispatchers.Main) {
+                            isPushingToCloud = false
                             lastCloudSyncTimeMs = System.currentTimeMillis()
                             isCloudSyncError = false
                             cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ আপডেটেড"
                             onComplete?.invoke(true, null)
-                        } else {
-                            val err = result.exceptionOrNull()?.localizedMessage ?: "অজানা ত্রুটি"
+                        }
+                        if (changedDuringPush) {
+                            scheduleCloudPush()
+                        }
+                    } else {
+                        val err = result.exceptionOrNull()?.localizedMessage ?: "অজানা ত্রুটি"
+                        setPendingPush(user.uid, true)
+                        withContext(Dispatchers.Main) {
+                            isPushingToCloud = false
                             isCloudSyncError = true
-                            cloudSyncStatusMessage = "ব্যাকআপ ব্যর্থ: $err"
+                            cloudSyncStatusMessage = "ব্যাকআপ অপেক্ষমাণ (অফলাইন/ত্রুটি)"
                             onComplete?.invoke(false, err)
                         }
                     }
@@ -775,7 +926,7 @@ class FinanceViewModel(
         fromSignIn: Boolean = false,
         onComplete: ((Boolean, String) -> Unit)? = null
     ) {
-        viewModelScope.launch(Dispatchers.IO) {
+        syncScope().launch {
             performSyncFromCloud(
                 uid = uid,
                 isManualRestore = isManualRestore,
@@ -792,11 +943,12 @@ class FinanceViewModel(
         onComplete: ((Boolean, String) -> Unit)?
     ) {
         syncMutex.withLock {
+            syncInProgressUid = uid
             try {
                 withContext(Dispatchers.Main) {
                     isConnectingToCloud = true
                     isCloudSyncError = false
-                    cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ খোঁজা হচ্ছে..."
+                    cloudSyncStatusMessage = if (isManualRestore || fromSignIn) "ক্লাউড ব্যাকআপ খোঁজা হচ্ছে..." else "ক্লাউড সিঙ্ক হচ্ছে..."
                 }
 
                 val repo = firestoreSyncRepository
@@ -806,8 +958,40 @@ class FinanceViewModel(
                         isConnectingToCloud = false
                         isCloudSyncError = true
                         cloudSyncStatusMessage = msg
-                        if (isManualRestore || fromSignIn) emitCloudToast(msg)
+                        if (isManualRestore) emitCloudToast(msg)
                         onComplete?.invoke(false, msg)
+                    }
+                    return
+                }
+
+                val hasLocal = hasMeaningfulLocalDataFromDb()
+                val localJson = generateBackupJsonFromDb(pretty = false)
+                val localHash = if (localJson.isNotEmpty()) sha256Hex(localJson) else ""
+                val lastSyncedHash = getLastSyncedHash(uid)
+                val pendingPush = isPendingPush(uid)
+                val pendingSignInRestore = fromSignIn || isPendingSignInRestore(uid)
+
+                // If NOT manual restore and NOT fresh sign-in, and device has un-pushed local edits, push local edits instead of overwriting them!
+                if (!isManualRestore && !pendingSignInRestore && hasLocal && (pendingPush || (lastSyncedHash.isNotEmpty() && localHash != lastSyncedHash))) {
+                    val pushRes = withContext(NonCancellable) {
+                        repo.pushUserData(localJson)
+                    }
+                    syncedCloudUid = uid
+                    withContext(Dispatchers.Main) {
+                        isConnectingToCloud = false
+                        if (pushRes.isSuccess) {
+                            setLastSyncedHash(uid, localHash)
+                            setPendingPush(uid, false)
+                            lastCloudSyncTimeMs = System.currentTimeMillis()
+                            isCloudSyncError = false
+                            cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ আপডেটেড"
+                            onComplete?.invoke(true, "লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে")
+                        } else {
+                            setPendingPush(uid, true)
+                            isCloudSyncError = true
+                            cloudSyncStatusMessage = "ব্যাকআপ অপেক্ষমাণ (অফলাইন)"
+                            onComplete?.invoke(false, pushRes.exceptionOrNull()?.localizedMessage ?: "অফলাইন")
+                        }
                     }
                     return
                 }
@@ -815,10 +999,13 @@ class FinanceViewModel(
                 val result = repo.fetchUserData()
                 if (result.isFailure) {
                     val errMsg = result.exceptionOrNull()?.localizedMessage ?: "ইন্টারনেট বা Firebase সংযোগ ব্যর্থ"
+                    if (!isManualRestore && !pendingSignInRestore) {
+                        syncedCloudUid = uid
+                    }
                     withContext(Dispatchers.Main) {
                         isConnectingToCloud = false
                         isCloudSyncError = true
-                        cloudSyncStatusMessage = "ক্লাউড রিস্টোর ব্যর্থ: $errMsg"
+                        cloudSyncStatusMessage = if (isManualRestore) "ক্লাউড রিস্টোর ব্যর্থ: $errMsg" else "অফলাইন মোড (কানেক্ট হলে সিঙ্ক হবে)"
                         if (isManualRestore || fromSignIn) {
                             emitCloudToast("ক্লাউড রিস্টোর করা যায়নি: $errMsg")
                         }
@@ -828,20 +1015,29 @@ class FinanceViewModel(
                 }
 
                 val jsonText = result.getOrNull()
-                val hasLocal = hasMeaningfulLocalDataFromDb()
 
                 if (!jsonText.isNullOrBlank()) {
-                    if (isManualRestore || !hasLocal) {
-                        // Restore directly on fresh install/reinstall/new device or explicit Restore click
+                    val cloudHash = sha256Hex(jsonText)
+                    val shouldAutoRestore = when {
+                        isManualRestore -> true
+                        pendingSignInRestore -> true
+                        !hasLocal -> true
+                        cloudHash == localHash -> false
+                        lastSyncedHash.isNotEmpty() && localHash == lastSyncedHash -> true
+                        else -> false
+                    }
+
+                    if (shouldAutoRestore) {
                         isRestoringOrSyncing = true
                         withContext(Dispatchers.Main) {
                             isSyncingFromCloud = true
                         }
                         var restored = false
                         try {
-                            restored = restoreFromJsonString(jsonText)
-                            // Allow Room/DataStore flows to settle before enabling auto-push again
-                            delay(500L)
+                            restored = withContext(NonCancellable) {
+                                restoreFromJsonString(jsonText)
+                            }
+                            delay(400L)
                         } finally {
                             isRestoringOrSyncing = false
                             withContext(Dispatchers.Main) {
@@ -851,13 +1047,20 @@ class FinanceViewModel(
                         }
 
                         if (restored) {
+                            val postRestoreJson = generateBackupJsonFromDb(pretty = false)
+                            val postRestoreHash = if (postRestoreJson.isNotEmpty()) sha256Hex(postRestoreJson) else cloudHash
+                            setLastSyncedHash(uid, postRestoreHash)
+                            setPendingPush(uid, false)
+                            setPendingSignInRestore(uid, false)
                             syncedCloudUid = uid
                             val msg = "ক্লাউড থেকে আপনার সব ডাটা রিস্টোর হয়েছে! 🎉"
                             withContext(Dispatchers.Main) {
                                 lastCloudSyncTimeMs = System.currentTimeMillis()
                                 isCloudSyncError = false
-                                cloudSyncStatusMessage = "ক্লাউড থেকে রিস্টোর সম্পন্ন"
-                                emitCloudToast(msg)
+                                cloudSyncStatusMessage = "ক্লাউড সিঙ্ক সক্রিয়"
+                                if (isManualRestore || fromSignIn) {
+                                    emitCloudToast(msg)
+                                }
                                 onComplete?.invoke(true, msg)
                             }
                         } else {
@@ -865,38 +1068,63 @@ class FinanceViewModel(
                             withContext(Dispatchers.Main) {
                                 isCloudSyncError = true
                                 cloudSyncStatusMessage = msg
-                                emitCloudToast(msg)
+                                if (isManualRestore || fromSignIn) emitCloudToast(msg)
                                 onComplete?.invoke(false, msg)
                             }
                         }
-                    } else if (fromSignIn) {
-                        // Both local device AND cloud have data when user actively signed in: ask user!
-                        withContext(Dispatchers.Main) {
-                            isConnectingToCloud = false
-                            pendingCloudConflictJson = jsonText
-                            cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ পাওয়া গেছে (সিদ্ধান্ত নিন)"
-                            onComplete?.invoke(true, "ক্লাউডে সংরক্ষিত ডাটা পাওয়া গেছে")
-                        }
-                    } else {
-                        // Cold start with existing signed-in user and existing local data: keep local & mark synced
+                    } else if (cloudHash == localHash) {
+                        // Already 100% synced quietly
+                        setLastSyncedHash(uid, localHash)
+                        setPendingPush(uid, false)
+                        setPendingSignInRestore(uid, false)
                         syncedCloudUid = uid
                         withContext(Dispatchers.Main) {
                             isConnectingToCloud = false
                             lastCloudSyncTimeMs = System.currentTimeMillis()
                             isCloudSyncError = false
                             cloudSyncStatusMessage = "ক্লাউড সিঙ্ক সক্রিয়"
+                            if (isManualRestore) emitCloudToast("আপনার সব ডাটা ইতোমধ্যে ক্লাউডের সাথে সিঙ্ক আছে!")
                             onComplete?.invoke(true, "ক্লাউড সিঙ্ক সক্রিয়")
+                        }
+                    } else {
+                        // Already signed-in session upgrading without prior hash: preserve local & sync to cloud
+                        setPendingSignInRestore(uid, false)
+                        syncedCloudUid = uid
+                        val pushRes = if (localJson.isNotEmpty()) {
+                            withContext(NonCancellable) { repo.pushUserData(localJson) }
+                        } else {
+                            Result.success(Unit)
+                        }
+                        withContext(Dispatchers.Main) {
+                            isConnectingToCloud = false
+                            if (pushRes.isSuccess) {
+                                setLastSyncedHash(uid, localHash)
+                                setPendingPush(uid, false)
+                                lastCloudSyncTimeMs = System.currentTimeMillis()
+                                isCloudSyncError = false
+                                cloudSyncStatusMessage = "ক্লাউড সিঙ্ক সক্রিয়"
+                                onComplete?.invoke(true, "ক্লাউড সিঙ্ক সক্রিয়")
+                            } else {
+                                setPendingPush(uid, true)
+                                isCloudSyncError = true
+                                cloudSyncStatusMessage = "ব্যাকআপ অপেক্ষমাণ"
+                                onComplete?.invoke(false, pushRes.exceptionOrNull()?.localizedMessage ?: "ব্যর্থ")
+                            }
                         }
                     }
                 } else {
                     // No cloud backup exists yet for this account
+                    setPendingSignInRestore(uid, false)
                     syncedCloudUid = uid
-                    if (!isManualRestore && hasLocal) {
-                        val localJson = generateBackupJsonFromDb(pretty = false)
-                        val pushRes = if (localJson.isNotEmpty()) repo.pushUserData(localJson) else Result.success(Unit)
+                    if (!isManualRestore && hasLocal && localJson.isNotEmpty()) {
+                        val pushRes = withContext(NonCancellable) {
+                            repo.pushUserData(localJson)
+                        }
                         withContext(Dispatchers.Main) {
                             isConnectingToCloud = false
                             if (pushRes.isSuccess) {
+                                setLastSyncedHash(uid, localHash)
+                                setPendingPush(uid, false)
                                 lastCloudSyncTimeMs = System.currentTimeMillis()
                                 isCloudSyncError = false
                                 cloudSyncStatusMessage = "লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে"
@@ -904,6 +1132,7 @@ class FinanceViewModel(
                                 onComplete?.invoke(true, "লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে")
                             } else {
                                 val err = pushRes.exceptionOrNull()?.localizedMessage ?: "ব্যাকআপ ব্যর্থ"
+                                setPendingPush(uid, true)
                                 isCloudSyncError = true
                                 cloudSyncStatusMessage = "ব্যাকআপ ব্যর্থ: $err"
                                 onComplete?.invoke(false, err)
@@ -913,7 +1142,11 @@ class FinanceViewModel(
                         val msg = if (isManualRestore) {
                             "এই জিমেইল অ্যাকাউন্টে কোনো ক্লাউড ব্যাকআপ পাওয়া যায়নি!"
                         } else {
-                            "নতুন ক্লাউড ব্যাকআপ প্রস্তুত"
+                            "ক্লাউড সিঙ্ক সক্রিয়"
+                        }
+                        if (!isManualRestore) {
+                            setLastSyncedHash(uid, localHash)
+                            setPendingPush(uid, false)
                         }
                         withContext(Dispatchers.Main) {
                             isConnectingToCloud = false
@@ -943,60 +1176,15 @@ class FinanceViewModel(
                     if (isManualRestore || fromSignIn) emitCloudToast("ক্লাউড রিস্টোর ব্যর্থ: $msg")
                     onComplete?.invoke(false, msg)
                 }
-            }
-        }
-    }
-
-    fun resolveCloudConflictRestoreCloud() {
-        val json = pendingCloudConflictJson ?: return
-        pendingCloudConflictJson = null
-        val uid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null } ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            syncMutex.withLock {
-                isRestoringOrSyncing = true
-                withContext(Dispatchers.Main) {
-                    isSyncingFromCloud = true
-                    isConnectingToCloud = true
-                }
-                var restored = false
-                try {
-                    restored = restoreFromJsonString(json)
-                    delay(500L)
-                } finally {
-                    isRestoringOrSyncing = false
-                    withContext(Dispatchers.Main) {
-                        isSyncingFromCloud = false
-                        isConnectingToCloud = false
-                    }
-                }
-                if (restored) {
-                    syncedCloudUid = uid
-                    withContext(Dispatchers.Main) {
-                        lastCloudSyncTimeMs = System.currentTimeMillis()
-                        isCloudSyncError = false
-                        cloudSyncStatusMessage = "ক্লাউড থেকে রিস্টোর সম্পন্ন"
-                        emitCloudToast("ক্লাউড থেকে আপনার সব ডাটা রিস্টোর হয়েছে! 🎉")
-                    }
-                }
-            }
-        }
-    }
-
-    fun resolveCloudConflictKeepLocal() {
-        pendingCloudConflictJson = null
-        val uid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null } ?: return
-        syncedCloudUid = uid
-        pushDataToCloud(showToast = true) { success, err ->
-            if (success) {
-                emitCloudToast("বর্তমান লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে! ☁️")
-            } else {
-                emitCloudToast("ব্যাকআপ ব্যর্থ: ${err ?: "অজানা ত্রুটি"}")
+            } finally {
+                syncInProgressUid = null
             }
         }
     }
 
     fun logoutAndClearLocal(onComplete: () -> Unit = {}) {
         debouncedPushJob?.cancel()
+        val prevUid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null }
         viewModelScope.launch(Dispatchers.IO) {
             withContext(NonCancellable) {
                 isRestoringOrSyncing = true
@@ -1004,6 +1192,11 @@ class FinanceViewModel(
                     isSyncingFromCloud = true
                 }
                 try {
+                    if (prevUid != null) {
+                        setPendingPush(prevUid, false)
+                        setLastSyncedHash(prevUid, "")
+                        setPendingSignInRestore(prevUid, false)
+                    }
                     dao.clearTransactions()
                     dao.clearPersons()
                     dao.clearNotices()
@@ -1017,6 +1210,7 @@ class FinanceViewModel(
                 } catch (e: Exception) {
                     e.printStackTrace()
                 } finally {
+                    lastObservedAuthUid = null
                     syncedCloudUid = null
                     isRestoringOrSyncing = false
                     try {
@@ -1026,7 +1220,6 @@ class FinanceViewModel(
                     }
                     withContext(Dispatchers.Main) {
                         isSyncingFromCloud = false
-                        pendingCloudConflictJson = null
                         cloudSyncStatusMessage = null
                         lastCloudSyncTimeMs = null
                         isCloudSyncError = false
@@ -1774,12 +1967,13 @@ class FinanceViewModelFactory(
     private val categoryDao: com.example.data.local.dao.CategoryDao,
     private val expenseDao: com.example.data.local.dao.ExpenseDao,
     private val userPreferencesRepository: UserPreferencesRepository,
-    private val firestoreSyncRepository: FirestoreSyncRepository
+    private val firestoreSyncRepository: FirestoreSyncRepository,
+    private val appContext: Context? = null
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(FinanceViewModel::class.java)) {
             @Suppress("UNCHECKED_CAST")
-            return FinanceViewModel(dao, marketItemDao, categoryDao, expenseDao, userPreferencesRepository, firestoreSyncRepository) as T
+            return FinanceViewModel(dao, marketItemDao, categoryDao, expenseDao, userPreferencesRepository, firestoreSyncRepository, appContext) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
     }
@@ -1836,19 +2030,14 @@ class MainActivity : ComponentActivity() {
                     localDb.categoryDao(),
                     localDb.expenseDao(),
                     userPrefsRepo,
-                    firestoreSyncRepo
+                    firestoreSyncRepo,
+                    context.applicationContext
                 )
             }
 
-            MaterialTheme(
-                colorScheme = androidx.compose.material3.lightColorScheme(
-                    primary = Color(0xFF2E7D32), // Darker green for light theme readability
-                    secondary = Color(0xFF1976D2), // Darker blue for readability
-                    background = Color(0xFFFFFFFF), // White background
-                    surface = Color(0xFFF5F6FA), // Off-white/Light grey card
-                    onBackground = Color(0xFF1C1B1F), // Dark text on background
-                    onSurface = Color(0xFF1C1B1F) // Dark text on surface
-                )
+            AdvancedExpenseTrackerTheme(
+                darkTheme = false,
+                dynamicColor = false
             ) {
                 val viewModel: FinanceViewModel = androidx.lifecycle.viewmodel.compose.viewModel(
                     factory = viewModelFactory
@@ -2022,43 +2211,19 @@ fun FinanceApp(
         }
     }
 
-    if (viewModel.pendingCloudConflictJson != null) {
-        AlertDialog(
-            onDismissRequest = { },
-            title = {
-                Text(
-                    text = "ক্লাউড ব্যাকআপ পাওয়া গেছে ☁️",
-                    color = Color(0xFF0F172A),
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-            },
-            text = {
-                Text(
-                    text = "আপনার এই Google অ্যাকাউন্টে আগে থেকে সেভ করা ক্লাউড ব্যাকআপ রয়েছে এবং এই ডিভাইসেও কিছু লোকাল ডাটা আছে। কোনটি রাখতে চান?",
-                    color = Color(0xFF475569),
-                    fontSize = 13.5.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = { viewModel.resolveCloudConflictRestoreCloud() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
-                ) {
-                    Text("ক্লাউড রিস্টোর করুন", color = Color.White, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { viewModel.resolveCloudConflictKeepLocal() }
-                ) {
-                    Text("বর্তমান ডাটা রাখুন", color = Color(0xFF64748B), fontWeight = FontWeight.SemiBold)
-                }
-            },
-            containerColor = Color.White,
-            shape = RoundedCornerShape(16.dp)
-        )
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> viewModel.flushPendingCloudSync(fromBackground = false)
+                Lifecycle.Event.ON_STOP -> viewModel.flushPendingCloudSync(fromBackground = true)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     if (viewModel.showDeleteConfirmDialog) {
@@ -2113,9 +2278,13 @@ fun FinanceApp(
             if (viewModel.currentTab == "NOTICE") {
                 FloatingActionButton(
                     onClick = { viewModel.showAddNoticeDialog = true },
-                    containerColor = Color(0xFF3498DB),
-                    contentColor = Color.White,
-                    modifier = Modifier.testTag("add_note_fab")
+                    containerColor = FabContainerColor,
+                    contentColor = FabContentColor,
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
+                        .testTag("add_note_fab")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Add,
@@ -2125,9 +2294,13 @@ fun FinanceApp(
             } else if (viewModel.currentTab == "ACCOUNT") {
                 FloatingActionButton(
                     onClick = { viewModel.showAddPersonDialog = true },
-                    containerColor = Color(0xFF2E7D32),
-                    contentColor = Color.White,
-                    modifier = Modifier.testTag("add_person_fab")
+                    containerColor = FabContainerColor,
+                    contentColor = FabContentColor,
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
+                        .testTag("add_person_fab")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Add,
@@ -2142,9 +2315,13 @@ fun FinanceApp(
                         viewModel.resetTrackerFormDateTime()
                         viewModel.showAddTransactionDialog = true
                     },
-                    containerColor = Color(0xFF1976D2),
-                    contentColor = Color.White,
-                    modifier = Modifier.testTag("add_transaction_fab")
+                    containerColor = FabContainerColor,
+                    contentColor = FabContentColor,
+                    elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
+                        .testTag("add_transaction_fab")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Add,
@@ -2166,19 +2343,23 @@ fun FinanceApp(
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Off FAB (Slate)
+                        // Off FAB (Soft Sky)
                         FloatingActionButton(
                             onClick = {
                                 selectedItems.forEach { item ->
                                     marketViewModel.updateItemActiveStatus(item, isActive = false)
                                 }
                             },
-                            containerColor = Color(0xFF64748B),
-                            contentColor = Color.White,
-                            modifier = Modifier.height(40.dp)
+                            containerColor = SoftFabContainer,
+                            contentColor = OnPrimaryContainerSoft,
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 2.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .border(1.dp, SoftFabBorder, RoundedCornerShape(14.dp))
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
@@ -2196,19 +2377,23 @@ fun FinanceApp(
                             }
                         }
 
-                        // On FAB (Green)
+                        // On FAB (Soft Emerald)
                         FloatingActionButton(
                             onClick = {
                                 selectedItems.forEach { item ->
                                     marketViewModel.updateItemActiveStatus(item, isActive = true)
                                 }
                             },
-                            containerColor = Color(0xFF10B981),
-                            contentColor = Color.White,
-                            modifier = Modifier.height(40.dp)
+                            containerColor = Color(0xFFDCFCE7),
+                            contentColor = IncomeGreen,
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 2.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .border(1.dp, Color(0xFFBBF7D0), RoundedCornerShape(14.dp))
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
@@ -2226,7 +2411,7 @@ fun FinanceApp(
                             }
                         }
 
-                        // Push to Tracker FAB (Blue)
+                        // Push to Tracker FAB (Vibrant Cobalt)
                         FloatingActionButton(
                             onClick = {
                                 val activeSelectedItems = selectedItems.filter { it.isActive }
@@ -2265,12 +2450,16 @@ fun FinanceApp(
                                     }
                                 }
                             },
-                            containerColor = Color(0xFF2563EB),
-                            contentColor = Color.White,
-                            modifier = Modifier.height(40.dp)
+                            containerColor = FabContainerColor,
+                            contentColor = FabContentColor,
+                            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .border(1.dp, FabBorderColor, RoundedCornerShape(14.dp))
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
@@ -2291,9 +2480,13 @@ fun FinanceApp(
                 } else {
                     FloatingActionButton(
                         onClick = { marketViewModel.showAddItemDialog = true },
-                        containerColor = Color(0xFF2563EB),
-                        contentColor = Color.White,
-                        modifier = Modifier.testTag("add_bazar_item_fab")
+                        containerColor = FabContainerColor,
+                        contentColor = FabContentColor,
+                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
+                            .testTag("add_bazar_item_fab")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Add,
@@ -2322,7 +2515,7 @@ fun FinanceApp(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.White)
+                .background(AppCanvasBrush)
                 .padding(innerPadding)
                 .pointerInput(Unit) {
                     detectHorizontalDragGestures(
@@ -2754,7 +2947,6 @@ fun AppHeader(
             val user = try { auth.currentUser } catch (e: Throwable) { null }
             if (user != null) {
                 viewModel.currentUserState = user
-                viewModel.onUserAuthenticated(user.uid)
             } else {
                 val cm = credentialManager ?: return@LaunchedEffect
                 val activity = context.findActivity() ?: return@LaunchedEffect
@@ -2831,7 +3023,7 @@ fun AppHeader(
                 TextButton(
                     onClick = { showAuthDialog = false }
                 ) {
-                    Text("বন্ধ করুন", color = Color(0xFF2563EB), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("বন্ধ করুন", color = PrimaryBlue, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             },
             containerColor = Color.White,
@@ -2841,89 +3033,97 @@ fun AppHeader(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
-        color = Color(0xFF2563EB),
-        shadowElevation = 8.dp,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
+        color = PrimaryBlue,
+        shadowElevation = 4.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        Column(
+            modifier = Modifier.fillMaxWidth()
         ) {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.clickable { showAuthDialog = true }
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Circle Profile Pic or H in circle
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (currentUser != null) Color(0xFF2E7D32) else Color(0xFF2563EB)
-                        )
-                        .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape),
-                    contentAlignment = Alignment.Center
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.clickable { showAuthDialog = true }
                 ) {
-                    if (currentUser != null) {
-                        val photoUrl = currentUser.photoUrl?.toString()
-                        if (photoUrl != null) {
-                            Image(
-                                painter = rememberAsyncImagePainter(photoUrl),
-                                contentDescription = "Profile Picture",
-                                modifier = Modifier.fillMaxSize()
-                            )
+                    // Circle Profile Pic or H in frosted-glass circle
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(HeroGlassBg)
+                            .border(
+                                1.dp,
+                                if (currentUser != null) HeroIncomeAccent.copy(alpha = 0.7f) else HeroGlassBorder,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (currentUser != null) {
+                            val photoUrl = currentUser.photoUrl?.toString()
+                            if (photoUrl != null) {
+                                Image(
+                                    painter = rememberAsyncImagePainter(photoUrl),
+                                    contentDescription = "Profile Picture",
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                val initial = currentUser.displayName?.firstOrNull()?.uppercase() ?: "H"
+                                Text(
+                                    text = initial,
+                                    color = HeroOnSurface,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                            }
                         } else {
-                            val initial = currentUser.displayName?.firstOrNull()?.uppercase() ?: "H"
                             Text(
-                                text = initial,
-                                color = Color.White,
+                                text = "H",
+                                color = HeroOnSurface,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp
                             )
                         }
-                    } else {
+                    }
+
+                    Column {
                         Text(
-                            text = "H",
-                            color = Color.White,
+                            text = "Meneger 2.0",
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp
+                            color = HeroOnSurface
+                        )
+                        Text(
+                            text = if (currentUser != null) (currentUser.displayName ?: "Signed In") else "Personal Finance & Market",
+                            fontSize = 10.5.sp,
+                            color = HeroOnSurfaceMuted
                         )
                     }
                 }
 
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Meneger 2.0 💰",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                    }
-                    Text(
-                        text = if (currentUser != null) (currentUser.displayName ?: "") else "All-in-One Personal Dashboard",
-                        fontSize = 9.sp,
-                        color = Color.White.copy(alpha = 0.7f)
+                IconButton(
+                    onClick = { onShowDrawerChange(true) },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(HeroGlassBg)
+                        .border(1.dp, HeroGlassBorder, RoundedCornerShape(12.dp))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Menu,
+                        contentDescription = "Menu Options",
+                        tint = HeroOnSurface,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
-
-            IconButton(
-                onClick = { onShowDrawerChange(true) }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Menu,
-                    contentDescription = "Menu Options",
-                    tint = Color.White,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
+            HorizontalDivider(color = HeroCardBorder, thickness = 1.dp)
         }
     }
 
@@ -3000,7 +3200,7 @@ fun AppHeader(
                     ) {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
-                            color = Color(0xFFF8FAFC),
+                            color = Color(0xFFECF3FF),
                             shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
                             tonalElevation = 8.dp,
                             shadowElevation = 16.dp
@@ -3027,11 +3227,8 @@ fun AppHeader(
                                             modifier = Modifier
                                                 .size(36.dp)
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .background(
-                                                    Brush.linearGradient(
-                                                        listOf(Color(0xFF2563EB), Color(0xFF4F46E5))
-                                                    )
-                                                ),
+                                                .heroWaveBackground()
+                                                .border(1.dp, HeroCardBorder, RoundedCornerShape(10.dp)),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text("M", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
@@ -3080,26 +3277,22 @@ fun AppHeader(
                                         modifier = Modifier.fillMaxWidth(),
                                         shape = RoundedCornerShape(18.dp),
                                         color = Color.Transparent,
-                                        border = BorderStroke(1.dp, if (currentUser != null) Color(0xFF334155) else Color(0xFFE2E8F0)),
-                                        shadowElevation = if (currentUser != null) 4.dp else 1.dp
+                                        border = BorderStroke(1.dp, if (currentUser != null) HeroCardBorder else OutlineLight),
+                                        shadowElevation = if (currentUser != null) 3.dp else 1.dp
                                     ) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(
+                                                .then(
                                                     if (currentUser != null) {
-                                                        Brush.linearGradient(
-                                                            listOf(
-                                                                Color(0xFF0F172A),
-                                                                Color(0xFF1E293B),
-                                                                Color(0xFF1E1E38)
-                                                            )
-                                                        )
+                                                        Modifier.heroWaveBackground()
                                                     } else {
-                                                        Brush.linearGradient(
-                                                            listOf(
-                                                                Color(0xFFF8FAFC),
-                                                                Color(0xFFEFF6FF)
+                                                        Modifier.background(
+                                                            Brush.linearGradient(
+                                                                listOf(
+                                                                    Color(0xFFF4F8FF),
+                                                                    Color(0xFFE9F1FF)
+                                                                )
                                                             )
                                                         )
                                                     }
@@ -3118,7 +3311,7 @@ fun AppHeader(
                                                             modifier = Modifier
                                                                 .size(48.dp)
                                                                 .clip(CircleShape)
-                                                                .border(2.dp, Brush.linearGradient(listOf(Color(0xFF38BDF8), Color(0xFF818CF8))), CircleShape)
+                                                                .border(2.dp, HeroGlassBorder, CircleShape)
                                                         )
                                                     } else {
                                                         Box(
@@ -3126,11 +3319,12 @@ fun AppHeader(
                                                                 .size(48.dp)
                                                                 .clip(CircleShape)
                                                                 .background(
-                                                                    if (currentUser != null) {
-                                                                        Brush.linearGradient(listOf(Color(0xFF2563EB), Color(0xFF7C3AED)))
-                                                                    } else {
-                                                                        Brush.linearGradient(listOf(Color(0xFF94A3B8), Color(0xFF64748B)))
-                                                                    }
+                                                                    if (currentUser != null) HeroGlassBg else SoftFabContainer
+                                                                )
+                                                                .border(
+                                                                    1.dp,
+                                                                    if (currentUser != null) HeroGlassBorder else SoftFabBorder,
+                                                                    CircleShape
                                                                 ),
                                                             contentAlignment = Alignment.Center
                                                         ) {
@@ -3139,7 +3333,7 @@ fun AppHeader(
                                                                     ?: currentUser.email?.take(1)?.uppercase() ?: "U"
                                                                 Text(
                                                                     text = letter,
-                                                                    color = Color.White,
+                                                                    color = HeroOnSurface,
                                                                     fontWeight = FontWeight.Bold,
                                                                     fontSize = 20.sp
                                                                 )
@@ -3147,7 +3341,7 @@ fun AppHeader(
                                                                 Icon(
                                                                     imageVector = Icons.Default.Person,
                                                                     contentDescription = null,
-                                                                    tint = Color.White,
+                                                                    tint = PrimaryBlue,
                                                                     modifier = Modifier.size(24.dp)
                                                                 )
                                                             }
@@ -3163,7 +3357,7 @@ fun AppHeader(
                                                             },
                                                             fontSize = 15.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = if (currentUser != null) Color.White else Color(0xFF0F172A),
+                                                            color = if (currentUser != null) HeroOnSurface else Color(0xFF0F172A),
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
                                                         )
@@ -3175,7 +3369,7 @@ fun AppHeader(
                                                                 "Local data only"
                                                             },
                                                             fontSize = 11.5.sp,
-                                                            color = if (currentUser != null) Color(0xFF94A3B8) else Color(0xFF64748B),
+                                                            color = if (currentUser != null) HeroOnSurfaceMuted else Color(0xFF64748B),
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
                                                         )
@@ -3184,7 +3378,7 @@ fun AppHeader(
 
                                                 Spacer(modifier = Modifier.height(10.dp))
                                                 HorizontalDivider(
-                                                    color = if (currentUser != null) Color(0xFF334155) else Color(0xFFE2E8F0),
+                                                    color = if (currentUser != null) HeroGlassBorder else OutlineLight,
                                                     thickness = 0.5.dp
                                                 )
                                                 Spacer(modifier = Modifier.height(8.dp))
@@ -3196,9 +3390,9 @@ fun AppHeader(
                                                 ) {
                                                     val statusDotColor = when {
                                                         currentUser == null -> Color(0xFFF59E0B)
-                                                        viewModel.isCloudSyncError -> Color(0xFFEF4444)
-                                                        viewModel.isConnectingToCloud || viewModel.isPushingToCloud || viewModel.isSyncingFromCloud -> Color(0xFF38BDF8)
-                                                        else -> Color(0xFF22C55E)
+                                                        viewModel.isCloudSyncError -> HeroExpenseAccent
+                                                        viewModel.isConnectingToCloud || viewModel.isPushingToCloud || viewModel.isSyncingFromCloud -> HeroOnSurface
+                                                        else -> HeroIncomeAccent
                                                     }
                                                     val statusLabel = when {
                                                         currentUser == null -> "Offline / Local Mode"
@@ -3209,8 +3403,9 @@ fun AppHeader(
                                                     }
                                                     val statusTextColor = when {
                                                         currentUser == null -> Color(0xFF64748B)
-                                                        viewModel.isCloudSyncError -> Color(0xFFFCA5A5)
-                                                        else -> Color(0xFF86EFAC)
+                                                        viewModel.isCloudSyncError -> HeroExpenseAccent
+                                                        viewModel.isConnectingToCloud || viewModel.isPushingToCloud || viewModel.isSyncingFromCloud -> HeroOnSurface
+                                                        else -> HeroIncomeAccent
                                                     }
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
@@ -3238,7 +3433,7 @@ fun AppHeader(
                                                             text = "Sign In →",
                                                             fontSize = 11.5.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            color = Color(0xFF2563EB),
+                                                            color = PrimaryBlue,
                                                             modifier = Modifier.clickable {
                                                                 closeDrawer()
                                                                 launchGoogleSignIn()
@@ -3279,7 +3474,7 @@ fun AppHeader(
                                                 title = "Backup to Cloud",
                                                 subtitle = "Save records to your Google account",
                                                 icon = Icons.Default.CloudUpload,
-                                                iconTint = Color(0xFF2563EB),
+                                                iconTint = PrimaryBlue,
                                                 iconBgColor = Color(0xFFEFF6FF)
                                             ) {
                                                 closeDrawer()
@@ -3401,13 +3596,13 @@ fun AppHeader(
                                                     Icon(
                                                         imageVector = Icons.Default.Info,
                                                         contentDescription = null,
-                                                        tint = Color(0xFF2563EB),
+                                                        tint = PrimaryBlue,
                                                         modifier = Modifier.size(16.dp)
                                                     )
                                                     Text(
                                                         text = "Tap any field to copy to clipboard",
                                                         fontSize = 11.5.sp,
-                                                        color = Color(0xFF2563EB),
+                                                        color = PrimaryBlue,
                                                         fontWeight = FontWeight.Medium
                                                     )
                                                 }
@@ -3481,7 +3676,12 @@ fun AppHeader(
                                             },
                                             enabled = !isSigningIn,
                                             colors = ButtonDefaults.buttonColors(
-                                                containerColor = if (currentUser != null) Color(0xFFDC2626) else Color(0xFF2563EB)
+                                                containerColor = if (currentUser != null) ExpenseSoftBg else SoftFabContainer,
+                                                contentColor = if (currentUser != null) ExpenseRed else PrimaryBlue
+                                            ),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (currentUser != null) Color(0xFFFECACA) else SoftFabBorder
                                             ),
                                             shape = RoundedCornerShape(14.dp),
                                             modifier = Modifier
@@ -3489,16 +3689,17 @@ fun AppHeader(
                                                 .height(50.dp),
                                             contentPadding = PaddingValues(horizontal = 16.dp)
                                         ) {
+                                            val buttonContentColor = if (currentUser != null) ExpenseRed else PrimaryBlue
                                             if (isSigningIn) {
                                                 CircularProgressIndicator(
                                                     modifier = Modifier.size(20.dp),
-                                                    color = Color.White,
+                                                    color = buttonContentColor,
                                                     strokeWidth = 2.dp
                                                 )
                                                 Spacer(modifier = Modifier.width(10.dp))
                                                 Text(
                                                     text = "Signing in...",
-                                                    color = Color.White,
+                                                    color = buttonContentColor,
                                                     fontSize = 14.sp,
                                                     fontWeight = FontWeight.Bold
                                                 )
@@ -3510,12 +3711,12 @@ fun AppHeader(
                                                     Icon(
                                                         imageVector = if (currentUser != null) Icons.Default.Logout else Icons.Default.Login,
                                                         contentDescription = null,
-                                                        tint = Color.White,
+                                                        tint = buttonContentColor,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                     Text(
                                                         text = if (currentUser != null) "Sign Out" else "Sign in with Google",
-                                                        color = Color.White,
+                                                        color = buttonContentColor,
                                                         fontSize = 14.sp,
                                                         fontWeight = FontWeight.Bold
                                                     )
@@ -3646,13 +3847,15 @@ fun DuesLedgerSessionView(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(24.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = Color(0xFF0060A8)
-            ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+            border = BorderStroke(1.dp, HeroCardBorder),
+            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heroWaveBackground()
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Top section
@@ -3666,7 +3869,7 @@ fun DuesLedgerSessionView(
                             text = "Net Status",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
-                            color = Color.White.copy(alpha = 0.85f)
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = netPrefix + convertToBengaliNumber(String.format(Locale.US, "%,.0f", netStandingAbs)),
@@ -3674,15 +3877,16 @@ fun DuesLedgerSessionView(
                                 fontSize = 26.sp,
                                 fontWeight = FontWeight.Bold
                             ),
-                            color = Color.White
+                            color = if (netStanding < 0.0) HeroExpenseAccent else HeroOnSurface
                         )
                     }
 
                     Box(
                         modifier = Modifier
                             .size(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White.copy(alpha = 0.2f)),
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(HeroGlassBg)
+                            .border(1.dp, HeroGlassBorder, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Text("👥", fontSize = 18.sp)
@@ -3698,13 +3902,13 @@ fun DuesLedgerSessionView(
                         Text(
                             text = "Receivable",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.8f)
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "৳ " + String.format(Locale.US, "%,.0f", totalReceivable),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFF86EFAC)
+                            color = HeroIncomeAccent
                         )
                     }
 
@@ -3712,13 +3916,13 @@ fun DuesLedgerSessionView(
                         Text(
                             text = "Payable",
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.8f)
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "৳ " + String.format(Locale.US, "%,.0f", totalPayable),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFFFCA5A5)
+                            color = HeroExpenseAccent
                         )
                     }
                 }
@@ -3733,13 +3937,13 @@ fun DuesLedgerSessionView(
                         Text(
                             text = "Receivable Ratio",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.85f)
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "${(receivableProgress * 100).toInt()}%",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            color = HeroOnSurface
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -3749,8 +3953,8 @@ fun DuesLedgerSessionView(
                             .fillMaxWidth()
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp)),
-                        color = Color(0xFF86EFAC),
-                        trackColor = Color.White.copy(alpha = 0.25f)
+                        color = HeroIncomeAccent,
+                        trackColor = HeroCardTrack
                     )
                 }
             }
@@ -3768,9 +3972,9 @@ fun DuesLedgerSessionView(
         if (persons.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFF1F5F9)),
+                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                border = BorderStroke(1.dp, CardBorderSky)
             ) {
                 Column(
                     modifier = Modifier
@@ -3808,11 +4012,11 @@ fun DuesLedgerSessionView(
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = SurfaceLight),
                         border = BorderStroke(
                             width = 1.dp,
-                            color = if (netBalance > 0) Color(0xFF2E7D32).copy(alpha = 0.25f) else if (netBalance < 0) Color(0xFFC62828).copy(alpha = 0.25f) else Color(0xFFE2E8F0)
+                            color = if (netBalance > 0) Color(0xFF2E7D32).copy(alpha = 0.28f) else if (netBalance < 0) Color(0xFFC62828).copy(alpha = 0.28f) else CardBorderSky
                         )
                     ) {
                         Column {
@@ -3889,7 +4093,7 @@ fun DuesLedgerSessionView(
                                         modifier = Modifier
                                             .size(24.dp)
                                             .clip(CircleShape)
-                                            .background(Color(0xFF1976D2).copy(alpha = 0.08f))
+                                            .background(PrimaryBlue.copy(alpha = 0.08f))
                                             .clickable {
                                                 personToEdit = person
                                                 editPersonNameInput = person.name
@@ -3904,11 +4108,11 @@ fun DuesLedgerSessionView(
 
                             // EXPANDED SECTION WITH INDIVIDUAL TRANSACTION DETAILS
                             if (expandedPersonId == person.id) {
-                                Divider(color = Color(0xFFE2E8F0), thickness = 1.dp)
+                                Divider(color = CardBorderSky, thickness = 1.dp)
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(Color(0xFFF8FAFC))
+                                        .background(PrimaryContainerSoft.copy(alpha = 0.5f))
                                         .padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
@@ -3919,8 +4123,12 @@ fun DuesLedgerSessionView(
                                     ) {
                                         Button(
                                             onClick = { showAddTxDialogForPerson = person },
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                                            shape = RoundedCornerShape(8.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = PrimaryBlue,
+                                                contentColor = Color.White
+                                            ),
+                                            border = BorderStroke(1.dp, FabBorderColor),
+                                            shape = RoundedCornerShape(10.dp),
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
@@ -4034,7 +4242,7 @@ fun DuesLedgerSessionView(
                                                                 ) {
                                                                     Text(
                                                                         text = "Repaid",
-                                                                        color = Color(0xFF1976D2),
+                                                                        color = PrimaryBlue,
                                                                         fontSize = 10.sp,
                                                                         fontWeight = FontWeight.Medium
                                                                     )
@@ -4063,12 +4271,15 @@ fun DuesLedgerSessionView(
                                                         ) {
                                                             Button(
                                                                 onClick = { showAddRepaymentDialogForTx = tx },
-                                                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
-                                                                shape = RoundedCornerShape(6.dp),
+                                                                colors = ButtonDefaults.buttonColors(
+                                                                    containerColor = SoftFabContainer,
+                                                                    contentColor = PrimaryBlue
+                                                                ),
+                                                                shape = RoundedCornerShape(8.dp),
                                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                                                 modifier = Modifier.height(24.dp)
                                                             ) {
-                                                                Text("Add Pay ➕", fontSize = 9.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                                                Text("Add Pay ➕", fontSize = 9.sp, color = PrimaryBlue, fontWeight = FontWeight.Bold)
                                                             }
 
                                                             Row(
@@ -4250,7 +4461,7 @@ fun DuesLedgerSessionView(
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = Color(0xFF0F172A),
                             unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = Color(0xFF1976D2),
+                            focusedBorderColor = PrimaryBlue,
                             unfocusedBorderColor = Color(0xFFCBD5E1)
                         ),
                         textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -4265,7 +4476,7 @@ fun DuesLedgerSessionView(
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = Color(0xFF0F172A),
                             unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = Color(0xFF1976D2),
+                            focusedBorderColor = PrimaryBlue,
                             unfocusedBorderColor = Color(0xFFCBD5E1)
                         ),
                         textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -4287,7 +4498,7 @@ fun DuesLedgerSessionView(
                             enabled = false,
                             label = { Text("Date & Time", fontSize = 11.sp) },
                             trailingIcon = {
-                                Icon(Icons.Default.DateRange, contentDescription = "Select Date & Time", tint = Color(0xFF1976D2))
+                                Icon(Icons.Default.DateRange, contentDescription = "Select Date & Time", tint = PrimaryBlue)
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
@@ -4552,7 +4763,7 @@ fun DuesLedgerSessionView(
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = Color(0xFF0F172A),
                                 unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = Color(0xFF1976D2),
+                                focusedBorderColor = PrimaryBlue,
                                 unfocusedBorderColor = Color(0xFFCBD5E1)
                             ),
                             textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -4568,7 +4779,7 @@ fun DuesLedgerSessionView(
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = Color(0xFF0F172A),
                                 unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = Color(0xFF1976D2),
+                                focusedBorderColor = PrimaryBlue,
                                 unfocusedBorderColor = Color(0xFFCBD5E1)
                             ),
                             textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -4696,7 +4907,7 @@ fun DuesLedgerSessionView(
                                             colors = OutlinedTextFieldDefaults.colors(
                                                 focusedTextColor = Color(0xFF0F172A),
                                                 unfocusedTextColor = Color(0xFF0F172A),
-                                                focusedBorderColor = Color(0xFF1976D2),
+                                                focusedBorderColor = PrimaryBlue,
                                                 unfocusedBorderColor = Color(0xFFCBD5E1)
                                             ),
                                             textStyle = LocalTextStyle.current.copy(fontSize = 13.sp)
@@ -4788,7 +4999,7 @@ fun DuesLedgerSessionView(
                                 showEditTransactionAndRepaymentsDialog = null
                                 Toast.makeText(context, "Transaction updated successfully!", Toast.LENGTH_SHORT).show()
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                            colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                             shape = RoundedCornerShape(6.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier.height(32.dp)
@@ -4818,7 +5029,7 @@ fun DuesLedgerSessionView(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color(0xFF0F172A),
                         unfocusedTextColor = Color(0xFF0F172A),
-                        focusedBorderColor = Color(0xFF1976D2),
+                        focusedBorderColor = PrimaryBlue,
                         unfocusedBorderColor = Color(0xFFCBD5E1)
                     ),
                     textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -4834,7 +5045,7 @@ fun DuesLedgerSessionView(
                             personToEdit = null
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                     shape = RoundedCornerShape(6.dp)
                 ) {
                     Text("Save", color = Color.White, fontSize = 11.sp)
@@ -5083,15 +5294,17 @@ fun TrackerSessionView(
 
         Card(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = Color(0xFF0060A8)
-            ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+            border = BorderStroke(1.dp, HeroCardBorder),
+            elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heroWaveBackground()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 // Top section
                 Row(
@@ -5102,25 +5315,27 @@ fun TrackerSessionView(
                     Column {
                         Text(
                             text = if (viewModel.filterStartDate != null) "Range Balance" else if (isMonthFiltered) "Monthly Balance" else "Current Balance",
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
-                            color = Color.White.copy(alpha = 0.85f)
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "৳ " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", filteredBalance)),
-                            fontSize = 21.sp,
+                            fontSize = 23.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            color = if (filteredBalance < 0.0) HeroExpenseAccent else HeroOnSurface
                         )
                     }
 
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (viewModel.filterType == "INCOME") Color(0xFF16A34A) else Color.White.copy(alpha = 0.22f))
-                            .then(
-                                if (viewModel.filterType == "INCOME") Modifier.border(1.5.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (viewModel.filterType == "INCOME") Color(0xFF10B981).copy(alpha = 0.38f) else HeroGlassBg)
+                            .border(
+                                1.dp,
+                                if (viewModel.filterType == "INCOME") HeroIncomeAccent else HeroGlassBorder,
+                                RoundedCornerShape(10.dp)
                             )
                             .clickable {
                                 viewModel.filterType = if (viewModel.filterType == "INCOME") "ALL" else "INCOME"
@@ -5139,28 +5354,28 @@ fun TrackerSessionView(
                     Column {
                         Text(
                             text = "Total Income",
-                            fontSize = 10.sp,
-                            color = Color.White.copy(alpha = 0.8f)
+                            fontSize = 10.5.sp,
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "৳ " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", filteredIncomeSum)),
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFF86EFAC)
+                            color = HeroIncomeAccent
                         )
                     }
 
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
                             text = "Total Expense",
-                            fontSize = 10.sp,
-                            color = Color.White.copy(alpha = 0.8f)
+                            fontSize = 10.5.sp,
+                            color = HeroOnSurfaceMuted
                         )
                         Text(
                             text = "৳ " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", filteredExpenseSum)),
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFFFCA5A5)
+                            color = HeroExpenseAccent
                         )
                     }
                 }
@@ -5178,34 +5393,34 @@ fun TrackerSessionView(
                         ) {
                             Text(
                                 text = if (viewModel.filterStartDate != null) "Prev. Bal:" else if (isMonthFiltered) "Prev. Month:" else "Expense Ratio",
-                                fontSize = 10.sp,
-                                color = Color.White.copy(alpha = 0.85f)
+                                fontSize = 10.5.sp,
+                                color = HeroOnSurfaceMuted
                             )
                             if (isMonthFiltered || viewModel.filterStartDate != null) {
                                 Text(
                                     text = "৳ " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", carryOverFromPrevMonths)),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF86EFAC)
+                                    color = HeroIncomeAccent
                                 )
                             }
                         }
                         Text(
                             text = "${(expenseRatio * 100).toInt()}%",
-                            fontSize = 10.sp,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White
+                            color = if (expenseRatio > 0.85f) HeroExpenseAccent else HeroOnSurface
                         )
                     }
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     LinearProgressIndicator(
                         progress = { expenseRatio },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = Color(0xFFFCA5A5),
-                        trackColor = Color.White.copy(alpha = 0.25f)
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = if (expenseRatio > 0.85f) HeroExpenseAccent else HeroOnSurface,
+                        trackColor = HeroCardTrack
                     )
                 }
             }
@@ -5356,6 +5571,10 @@ fun TrackerSessionView(
                         )
 
                         // 1 & 2. Category & Amount side-by-side
+                        var isAmountFocused by remember(viewModel.showAddTransactionDialog) { mutableStateOf(false) }
+                        var showMiniCalculator by remember(viewModel.showAddTransactionDialog) { mutableStateOf(false) }
+                        val fieldAccentColor = if (dialogType == "INCOME") Color(0xFF2E7D32) else Color(0xFFC62828)
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5368,7 +5587,7 @@ fun TrackerSessionView(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedTextColor = Color(0xFF0F172A),
                                     unfocusedTextColor = Color(0xFF0F172A),
-                                    focusedBorderColor = if (dialogType == "INCOME") Color(0xFF2E7D32) else Color(0xFFC62828),
+                                    focusedBorderColor = fieldAccentColor,
                                     unfocusedBorderColor = Color(0xFFCBD5E1)
                                 ),
                                 textStyle = LocalTextStyle.current.copy(fontSize = 14.sp),
@@ -5379,16 +5598,59 @@ fun TrackerSessionView(
                                 value = viewModel.amountInput,
                                 onValueChange = { viewModel.amountInput = it },
                                 placeholder = { Text("Amount (৳)", fontSize = 14.sp, maxLines = 1, softWrap = false) },
+                                trailingIcon = if (isAmountFocused) {
+                                    {
+                                        IconButton(
+                                            onClick = { showMiniCalculator = true },
+                                            modifier = Modifier.testTag("amount_calculator_button")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(fieldAccentColor.copy(alpha = 0.12f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Calculate,
+                                                    contentDescription = stringResource(R.string.cd_open_calculator),
+                                                    tint = fieldAccentColor,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 singleLine = true,
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedTextColor = Color(0xFF0F172A),
                                     unfocusedTextColor = Color(0xFF0F172A),
-                                    focusedBorderColor = if (dialogType == "INCOME") Color(0xFF2E7D32) else Color(0xFFC62828),
+                                    focusedBorderColor = fieldAccentColor,
                                     unfocusedBorderColor = Color(0xFFCBD5E1)
                                 ),
                                 textStyle = LocalTextStyle.current.copy(fontSize = 14.sp),
-                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 52.dp)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 52.dp)
+                                    .onFocusChanged { focusState ->
+                                        isAmountFocused = focusState.isFocused
+                                    }
+                                    .testTag("tracker_amount_input")
+                            )
+                        }
+
+                        if (showMiniCalculator) {
+                            MiniCalculatorDialog(
+                                initialAmount = viewModel.amountInput,
+                                accentColor = fieldAccentColor,
+                                onDismiss = { showMiniCalculator = false },
+                                onApplyResult = { calculatedAmount ->
+                                    viewModel.amountInput = calculatedAmount
+                                    showMiniCalculator = false
+                                }
                             )
                         }
 
@@ -5620,7 +5882,8 @@ fun TrackerSessionView(
                                 yearMenuExpanded = true
                             },
                             modifier = Modifier.fillMaxWidth().height(34.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = if (isRangeActive) Color(0xFFF1F5F9).copy(alpha = 0.5f) else Color(0xFFF1F5F9)),
+                            colors = ButtonDefaults.buttonColors(containerColor = if (isRangeActive) PrimaryContainerSoft.copy(alpha = 0.55f) else PrimaryContainerSoft),
+                            border = BorderStroke(1.dp, if (isRangeActive) CardBorderSky.copy(alpha = 0.55f) else SoftFabBorder),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
                         ) {
@@ -5630,14 +5893,14 @@ fun TrackerSessionView(
                             ) {
                                 Text(
                                     text = if (isRangeActive) "Year" else if (viewModel.filterYear == "ALL") "All Years" else "$selectedYearText",
-                                    color = if (isRangeActive) Color(0xFF94A3B8) else Color(0xFF0F172A),
+                                    color = if (isRangeActive) Color(0xFF7B93BA) else OnPrimaryContainerSoft,
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(2.dp))
-                                Text("▼", color = Color(0xFF64748B), fontSize = 6.sp)
+                                Text("▼", color = PrimaryBlue, fontSize = 6.sp)
                             }
                         }
 
@@ -5684,8 +5947,9 @@ fun TrackerSessionView(
                             },
                             modifier = Modifier.fillMaxWidth().height(34.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isRangeActive || viewModel.filterYear == "ALL") Color(0xFFF1F5F9).copy(alpha = 0.5f) else Color(0xFFF1F5F9)
+                                containerColor = if (isRangeActive || viewModel.filterYear == "ALL") PrimaryContainerSoft.copy(alpha = 0.55f) else PrimaryContainerSoft
                             ),
+                            border = BorderStroke(1.dp, if (isRangeActive || viewModel.filterYear == "ALL") CardBorderSky.copy(alpha = 0.55f) else SoftFabBorder),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
                         ) {
@@ -5695,14 +5959,14 @@ fun TrackerSessionView(
                             ) {
                                 Text(
                                     text = if (isRangeActive) "Month" else if (viewModel.filterMonth == "ALL") "All Months" else "$selectedMonthText",
-                                    color = if (isRangeActive || viewModel.filterYear == "ALL") Color(0xFF94A3B8) else Color(0xFF0F172A),
+                                    color = if (isRangeActive || viewModel.filterYear == "ALL") Color(0xFF7B93BA) else OnPrimaryContainerSoft,
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(2.dp))
-                                Text("▼", color = Color(0xFF64748B), fontSize = 6.sp)
+                                Text("▼", color = PrimaryBlue, fontSize = 6.sp)
                             }
                         }
 
@@ -5747,8 +6011,9 @@ fun TrackerSessionView(
                             },
                             modifier = Modifier.fillMaxWidth().height(34.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isRangeActive || viewModel.filterYear == "ALL" || viewModel.filterMonth == "ALL") Color(0xFFF1F5F9).copy(alpha = 0.5f) else Color(0xFFF1F5F9)
+                                containerColor = if (isRangeActive || viewModel.filterYear == "ALL" || viewModel.filterMonth == "ALL") PrimaryContainerSoft.copy(alpha = 0.55f) else PrimaryContainerSoft
                             ),
+                            border = BorderStroke(1.dp, if (isRangeActive || viewModel.filterYear == "ALL" || viewModel.filterMonth == "ALL") CardBorderSky.copy(alpha = 0.55f) else SoftFabBorder),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
                         ) {
@@ -5758,14 +6023,14 @@ fun TrackerSessionView(
                             ) {
                                 Text(
                                     text = if (isRangeActive) "Day" else if (viewModel.filterDay == "ALL") "All Days" else "$selectedDayText",
-                                    color = if (isRangeActive || viewModel.filterYear == "ALL" || viewModel.filterMonth == "ALL") Color(0xFF94A3B8) else Color(0xFF0F172A),
+                                    color = if (isRangeActive || viewModel.filterYear == "ALL" || viewModel.filterMonth == "ALL") Color(0xFF7B93BA) else OnPrimaryContainerSoft,
                                     fontSize = 8.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(2.dp))
-                                Text("▼", color = Color(0xFF64748B), fontSize = 6.sp)
+                                Text("▼", color = PrimaryBlue, fontSize = 6.sp)
                             }
                         }
 
@@ -5799,8 +6064,9 @@ fun TrackerSessionView(
                     Button(
                         onClick = { showDateRangeDialog = true },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isRangeActive) Color(0xFF0D9488) else Color(0xFFF1F5F9)
+                            containerColor = if (isRangeActive) PrimaryBlue else PrimaryContainerSoft
                         ),
+                        border = BorderStroke(1.dp, if (isRangeActive) FabBorderColor else SoftFabBorder),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
                         modifier = Modifier.weight(0.95f).height(34.dp)
@@ -5813,7 +6079,7 @@ fun TrackerSessionView(
                             Spacer(modifier = Modifier.width(2.dp))
                             Text(
                                 text = "Range",
-                                color = if (isRangeActive) Color.White else Color(0xFF0F172A),
+                                color = if (isRangeActive) Color.White else OnPrimaryContainerSoft,
                                 fontSize = 8.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -5831,8 +6097,9 @@ fun TrackerSessionView(
                             }
                         },
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isSearchVisible) Color(0xFF1976D2) else Color(0xFFF1F5F9)
+                            containerColor = if (isSearchVisible) PrimaryBlue else PrimaryContainerSoft
                         ),
+                        border = BorderStroke(1.dp, if (isSearchVisible) FabBorderColor else SoftFabBorder),
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
                         modifier = Modifier.weight(0.95f).height(34.dp)
@@ -5845,7 +6112,7 @@ fun TrackerSessionView(
                             Spacer(modifier = Modifier.width(2.dp))
                             Text(
                                 text = if (isSearchVisible) "Hide" else "Search",
-                                color = if (isSearchVisible) Color.White else Color(0xFF0F172A),
+                                color = if (isSearchVisible) Color.White else OnPrimaryContainerSoft,
                                 fontSize = 8.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -5861,8 +6128,8 @@ fun TrackerSessionView(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFFCCFBF1))
-                            .border(1.dp, Color(0xFF5EEAD4), RoundedCornerShape(8.dp))
+                            .background(PrimaryContainerSoft)
+                            .border(1.dp, SoftFabBorder, RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -5876,14 +6143,14 @@ fun TrackerSessionView(
                                 text = "Range: $startStr - $endStr",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Color(0xFF0F766E)
+                                color = OnPrimaryContainerSoft
                             )
                         }
                         Text(
                             text = "✕ Clear",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color(0xFFE11D48),
+                            color = ExpenseRed,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
                                 .clickable { viewModel.clearDateRange() }
@@ -6068,7 +6335,7 @@ fun TrackerSessionView(
                                     viewModel.filterEndDate = endCal.timeInMillis
                                     showDateRangeDialog = false
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0D9488)),
+                                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Text("Apply Range", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -6107,7 +6374,7 @@ fun TrackerSessionView(
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = Color(0xFF0F172A),
                                 unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = Color(0xFF1976D2),
+                                focusedBorderColor = PrimaryBlue,
                                 unfocusedBorderColor = Color(0xFFCBD5E1)
                             )
                         )
@@ -6131,14 +6398,19 @@ fun TrackerSessionView(
                                 val isSelected = searchViewMode == mode
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isSelected) Color(0xFF1976D2) else Color(0xFFE2E8F0))
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSelected) SoftFabContainer else Color(0xFFF1F5F9))
+                                        .border(
+                                            1.dp,
+                                            if (isSelected) SoftFabBorder else Color(0xFFE2E8F0),
+                                            RoundedCornerShape(8.dp)
+                                        )
                                         .clickable { searchViewMode = mode }
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
                                     Text(
                                         text = label,
-                                        color = if (isSelected) Color.White else Color(0xFF475569),
+                                        color = if (isSelected) PrimaryBlue else Color(0xFF475569),
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -6179,8 +6451,8 @@ fun TrackerSessionView(
                             // 1. Category Summary Card (Full Width)
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC)),
-                                border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
+                                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
+                                border = BorderStroke(1.dp, CardBorderSky),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Column(
@@ -6220,7 +6492,7 @@ fun TrackerSessionView(
                                                     Icon(
                                                         imageVector = Icons.Default.List,
                                                         contentDescription = null,
-                                                        tint = Color(0xFF1976D2),
+                                                        tint = PrimaryBlue,
                                                         modifier = Modifier.size(14.dp)
                                                     )
                                                     Text(
@@ -6247,8 +6519,8 @@ fun TrackerSessionView(
                             // 2. Group/Person Summary Card (Full Width)
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC)),
-                                border = BorderStroke(0.5.dp, Color(0xFFE2E8F0)),
+                                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
+                                border = BorderStroke(1.dp, CardBorderSky),
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Column(
@@ -6289,7 +6561,7 @@ fun TrackerSessionView(
                                                     Icon(
                                                         imageVector = Icons.Default.Person,
                                                         contentDescription = null,
-                                                        tint = Color(0xFF1976D2),
+                                                        tint = PrimaryBlue,
                                                         modifier = Modifier.size(14.dp)
                                                     )
                                                     Text(
@@ -6337,9 +6609,9 @@ fun TrackerSessionView(
         if (filteredTxList.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFF1F5F9)),
+                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                border = BorderStroke(1.dp, CardBorderSky)
             ) {
                 Column(
                     modifier = Modifier
@@ -6372,8 +6644,8 @@ fun TrackerSessionView(
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
+                border = BorderStroke(1.dp, CardBorderSky)
             ) {
                 Column {
                     Box(modifier = Modifier.fillMaxWidth()) {
@@ -6427,12 +6699,12 @@ fun TrackerSessionView(
                     }
 
                     if (filteredTxList.size > 5) {
-                        Divider(color = Color(0xFFE2E8F0), thickness = 1.dp)
+                        Divider(color = CardBorderSky, thickness = 1.dp)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { viewModel.showAllTransactions = !viewModel.showAllTransactions }
-                                .background(Color(0xFFF8FAFC))
+                                .background(PrimaryContainerSoft.copy(alpha = 0.7f))
                                 .padding(vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -6442,7 +6714,7 @@ fun TrackerSessionView(
                             ) {
                                 Text(
                                     text = if (viewModel.showAllTransactions) "Show Less 🔼" else "Show All 🔽",
-                                    color = Color(0xFF1976D2),
+                                    color = PrimaryBlue,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -6462,8 +6734,8 @@ fun TrackerSessionView(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC)),
-            border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+            colors = CardDefaults.cardColors(containerColor = SurfaceLight),
+            border = BorderStroke(1.dp, CardBorderSky)
         ) {
             Column(modifier = Modifier.padding(8.dp)) {
                 Text(
@@ -6537,12 +6809,13 @@ fun TrackerSessionView(
                         Button(
                             onClick = { showAllDailySummaries = !showAllDailySummaries },
                             modifier = Modifier.fillMaxWidth().height(34.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF1F5F9)),
+                            colors = ButtonDefaults.buttonColors(containerColor = PrimaryContainerSoft),
+                            border = BorderStroke(1.dp, SoftFabBorder),
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Text(
                                 text = if (showAllDailySummaries) "Show Less 🔼" else "Show All 🔽",
-                                color = Color(0xFF0F172A),
+                                color = PrimaryBlue,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -6651,7 +6924,7 @@ fun TransactionItemRow(
                                 )
                                 Text(
                                     text = "🏷️ $pName",
-                                    color = Color(0xFF1976D2),
+                                    color = PrimaryBlue,
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -6677,7 +6950,7 @@ fun TransactionItemRow(
                         modifier = Modifier
                             .size(24.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF1976D2).copy(alpha = 0.08f))
+                            .background(PrimaryBlue.copy(alpha = 0.08f))
                             .clickable { onEdit() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -6814,7 +7087,7 @@ fun NoticeSessionView(
                                 text = "Text",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (!isChecklistMode) Color(0xFF1976D2) else Color(0xFF64748B)
+                                color = if (!isChecklistMode) PrimaryBlue else Color(0xFF64748B)
                             )
                         }
 
@@ -6850,7 +7123,7 @@ fun NoticeSessionView(
                                 text = "Checklist",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isChecklistMode) Color(0xFF1976D2) else Color(0xFF64748B)
+                                color = if (isChecklistMode) PrimaryBlue else Color(0xFF64748B)
                             )
                         }
                     }
@@ -6865,7 +7138,7 @@ fun NoticeSessionView(
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = Color(0xFF0F172A),
                             unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = Color(0xFF1976D2),
+                            focusedBorderColor = PrimaryBlue,
                             unfocusedBorderColor = Color(0xFFCBD5E1)
                         ),
                         textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -6884,7 +7157,7 @@ fun NoticeSessionView(
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = Color(0xFF0F172A),
                                 unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = Color(0xFF1976D2),
+                                focusedBorderColor = PrimaryBlue,
                                 unfocusedBorderColor = Color(0xFFCBD5E1)
                             ),
                             textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
@@ -6912,7 +7185,7 @@ fun NoticeSessionView(
                                         onCheckedChange = { checked ->
                                             checklistItems[index] = item.copy(isChecked = checked)
                                         },
-                                        colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1976D2)),
+                                        colors = CheckboxDefaults.colors(checkedColor = PrimaryBlue),
                                         modifier = Modifier.size(28.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
@@ -6934,7 +7207,7 @@ fun NoticeSessionView(
                                             checklistItems.add(index + 1, NoteChecklistItem(false, ""))
                                         }),
                                         colors = OutlinedTextFieldDefaults.colors(
-                                            focusedBorderColor = Color(0xFF1976D2),
+                                            focusedBorderColor = PrimaryBlue,
                                             unfocusedBorderColor = Color(0xFFE2E8F0)
                                         )
                                     )
@@ -6972,7 +7245,7 @@ fun NoticeSessionView(
                                 Icon(
                                     imageVector = Icons.Default.Add,
                                     contentDescription = null,
-                                    tint = Color(0xFF1976D2),
+                                    tint = PrimaryBlue,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -6980,7 +7253,7 @@ fun NoticeSessionView(
                                     text = "Add Checklist Item",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF1976D2)
+                                    color = PrimaryBlue
                                 )
                             }
                         }
@@ -7010,8 +7283,12 @@ fun NoticeSessionView(
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2)),
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FabContainerColor,
+                            contentColor = FabContentColor
+                        ),
+                        border = BorderStroke(1.dp, FabBorderColor),
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         val buttonText = if (viewModel.editingNotice != null) "Update Note 📓" else "Save Note 📓"
@@ -7065,9 +7342,9 @@ fun NoticeSessionView(
         if (notices.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFF1F5F9)),
+                colors = CardDefaults.cardColors(containerColor = SurfaceLight),
                 shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                border = BorderStroke(1.dp, CardBorderSky)
             ) {
                 Column(
                     modifier = Modifier
@@ -7226,13 +7503,17 @@ fun StickyNoteCard(
         if (clean.length > 50) clean.take(50) + "..." else clean
     }
 
+    val cardBackgroundColor = if (isChecklist) Color(0xFFE7F0FF) else SurfaceLight
+    val cardBorderColor = if (isChecklist) Color(0xFF9AC0FF) else CardBorderSky
+    val iconBadgeColor = if (isChecklist) Color(0xFFCEE1FF) else PrimaryContainerSoft
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onOpenDetail() },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+        colors = CardDefaults.cardColors(containerColor = cardBackgroundColor),
+        border = BorderStroke(1.dp, cardBorderColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Row(
@@ -7246,7 +7527,7 @@ fun StickyNoteCard(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (isChecklist) Color(0xFFEFF6FF) else Color(0xFFFEF3C7)),
+                    .background(iconBadgeColor),
                 contentAlignment = Alignment.Center
             ) {
                 Text(if (isChecklist) "☑️" else "📝", fontSize = 20.sp)
@@ -7269,7 +7550,7 @@ fun StickyNoteCard(
                     Text(
                         text = previewText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isChecklist) Color(0xFF1D4ED8) else Color(0xFF64748B),
+                        color = if (isChecklist) PrimaryBlue else Color(0xFF3B5580),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -7279,7 +7560,7 @@ fun StickyNoteCard(
                 Text(
                     text = "📅 " + convertToBengaliNumber(dateString),
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF94A3B8)
+                    color = Color(0xFF64748B)
                 )
             }
 
@@ -7295,14 +7576,14 @@ fun StickyNoteCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                            .background(if (canMoveUp) SoftFabContainer else Color(0xFFF1F5F9))
                             .clickable(enabled = canMoveUp) { onMoveUp() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowUp,
                             contentDescription = "Move Up",
-                            tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                            tint = if (canMoveUp) PrimaryBlue else Color(0xFF94A3B8),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -7311,14 +7592,14 @@ fun StickyNoteCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                            .background(if (canMoveDown) SoftFabContainer else Color(0xFFF1F5F9))
                             .clickable(enabled = canMoveDown) { onMoveDown() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowDown,
                             contentDescription = "Move Down",
-                            tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                            tint = if (canMoveDown) PrimaryBlue else Color(0xFF94A3B8),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -7332,7 +7613,7 @@ fun StickyNoteCard(
                         Icon(
                             imageVector = Icons.Default.Edit,
                             contentDescription = "Edit Note",
-                            tint = Color(0xFF1976D2),
+                            tint = PrimaryBlue,
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -7406,7 +7687,7 @@ fun NoteDetailDialog(
                             Icon(
                                 imageVector = Icons.Default.Edit,
                                 contentDescription = "Edit",
-                                tint = Color(0xFF1976D2)
+                                tint = PrimaryBlue
                             )
                         }
                         IconButton(onClick = onDelete) {
@@ -7526,7 +7807,7 @@ fun NoteDetailDialog(
                                                         val newCombined = if (parsedTitle.isNotEmpty()) "$parsedTitle===NOTE_TITLE===${newLines.joinToString("\n")}" else newLines.joinToString("\n")
                                                         onUpdate(notice.copy(content = newCombined))
                                                     },
-                                                    colors = CheckboxDefaults.colors(checkedColor = Color(0xFF1976D2)),
+                                                    colors = CheckboxDefaults.colors(checkedColor = PrimaryBlue),
                                                     modifier = Modifier.size(22.dp)
                                                 )
                                                 Spacer(modifier = Modifier.width(10.dp))
@@ -7677,7 +7958,7 @@ fun DoubleTapDetailsDialog(transaction: TransactionEntity, onDismiss: () -> Unit
                                     text = "🏷️ Category: ${transaction.personName}",
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = Color(0xFF1976D2)
+                                    color = PrimaryBlue
                                 )
                             }
                         }
@@ -7726,118 +8007,69 @@ fun DoubleTapDetailsDialog(transaction: TransactionEntity, onDismiss: () -> Unit
 @Composable
 fun BottomNavigationBar(activeTab: String, onTabSelected: (String) -> Unit) {
     Surface(
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        color = Color(0xFF2563EB),
-        shadowElevation = 8.dp,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+        color = PrimaryBlue,
+        shadowElevation = 6.dp,
         modifier = Modifier
-            .windowInsetsPadding(WindowInsets.navigationBars)
             .fillMaxWidth()
+            .windowInsetsPadding(WindowInsets.navigationBars)
     ) {
-        NavigationBar(
-            containerColor = Color.Transparent,
-            tonalElevation = 0.dp,
-            modifier = Modifier.fillMaxWidth().height(64.dp)
-        ) {
-        NavigationBarItem(
-            selected = activeTab == "NOTICE",
-            onClick = { onTabSelected("NOTICE") },
-            icon = { Icon(imageVector = Icons.Default.EditNote, contentDescription = "Notebook", modifier = Modifier.size(24.dp)) },
-            label = { Text("Notebook", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) },
-            modifier = Modifier
-                .padding(horizontal = 2.dp, vertical = 2.dp)
-                .background(
-                    color = if (activeTab == "NOTICE") Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                    shape = RoundedCornerShape(12.dp)
-                ),
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color.White,
-                unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                selectedTextColor = Color.White,
-                unselectedTextColor = Color.White.copy(alpha = 0.6f),
-                indicatorColor = Color.Transparent
-            )
-        )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = HeroCardBorder, thickness = 1.dp)
+            NavigationBar(
+                containerColor = Color.Transparent,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+            ) {
+                val navItemColors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = HeroOnSurface,
+                    unselectedIconColor = Color.White.copy(alpha = 0.72f),
+                    selectedTextColor = HeroOnSurface,
+                    unselectedTextColor = Color.White.copy(alpha = 0.78f),
+                    indicatorColor = Color.White.copy(alpha = 0.26f)
+                )
 
-        NavigationBarItem(
-            selected = activeTab == "ACCOUNT",
-            onClick = { onTabSelected("ACCOUNT") },
-            icon = { Icon(imageVector = Icons.Default.People, contentDescription = "Account", modifier = Modifier.size(22.dp)) },
-            label = { Text("Account", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) },
-            modifier = Modifier
-                .padding(horizontal = 2.dp, vertical = 2.dp)
-                .background(
-                    color = if (activeTab == "ACCOUNT") Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                    shape = RoundedCornerShape(12.dp)
-                ),
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color.White,
-                unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                selectedTextColor = Color.White,
-                unselectedTextColor = Color.White.copy(alpha = 0.6f),
-                indicatorColor = Color.Transparent
-            )
-        )
+                NavigationBarItem(
+                    selected = activeTab == "NOTICE",
+                    onClick = { onTabSelected("NOTICE") },
+                    icon = { Icon(imageVector = Icons.Default.EditNote, contentDescription = "Notebook", modifier = Modifier.size(23.dp)) },
+                    label = { Text("Notebook", fontSize = 10.sp, fontWeight = if (activeTab == "NOTICE") FontWeight.Bold else FontWeight.Medium) },
+                    colors = navItemColors
+                )
 
-        NavigationBarItem(
-            selected = activeTab == "TRACKER",
-            onClick = { onTabSelected("TRACKER") },
-            icon = { Icon(imageVector = Icons.Default.AccountBalanceWallet, contentDescription = "Tracker", modifier = Modifier.size(22.dp)) },
-            label = { Text("Tracker", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) },
-            modifier = Modifier
-                .padding(horizontal = 2.dp, vertical = 2.dp)
-                .background(
-                    color = if (activeTab == "TRACKER") Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                    shape = RoundedCornerShape(12.dp)
-                ),
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color.White,
-                unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                selectedTextColor = Color.White,
-                unselectedTextColor = Color.White.copy(alpha = 0.6f),
-                indicatorColor = Color.Transparent
-            )
-        )
+                NavigationBarItem(
+                    selected = activeTab == "ACCOUNT",
+                    onClick = { onTabSelected("ACCOUNT") },
+                    icon = { Icon(imageVector = Icons.Default.People, contentDescription = "Account", modifier = Modifier.size(22.dp)) },
+                    label = { Text("Account", fontSize = 10.sp, fontWeight = if (activeTab == "ACCOUNT") FontWeight.Bold else FontWeight.Medium) },
+                    colors = navItemColors
+                )
 
-        NavigationBarItem(
-            selected = activeTab == "BAZAR",
-            onClick = { onTabSelected("BAZAR") },
-            icon = { Icon(imageVector = Icons.Default.ShoppingCart, contentDescription = "Bazar", modifier = Modifier.size(22.dp)) },
-            label = { Text("Bazar", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) },
-            modifier = Modifier
-                .padding(horizontal = 2.dp, vertical = 2.dp)
-                .background(
-                    color = if (activeTab == "BAZAR") Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                    shape = RoundedCornerShape(12.dp)
-                ),
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color.White,
-                unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                selectedTextColor = Color.White,
-                unselectedTextColor = Color.White.copy(alpha = 0.6f),
-                indicatorColor = Color.Transparent
-            )
-        )
+                NavigationBarItem(
+                    selected = activeTab == "TRACKER",
+                    onClick = { onTabSelected("TRACKER") },
+                    icon = { Icon(imageVector = Icons.Default.AccountBalanceWallet, contentDescription = "Tracker", modifier = Modifier.size(22.dp)) },
+                    label = { Text("Tracker", fontSize = 10.sp, fontWeight = if (activeTab == "TRACKER") FontWeight.Bold else FontWeight.Medium) },
+                    colors = navItemColors
+                )
 
-        NavigationBarItem(
-            selected = activeTab == "BUDGET",
-            onClick = { onTabSelected("BUDGET") },
-            icon = { Icon(imageVector = Icons.Default.PieChart, contentDescription = "Budget", modifier = Modifier.size(22.dp)) },
-            label = { Text("Budget", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) },
-            modifier = Modifier
-                .padding(horizontal = 2.dp, vertical = 2.dp)
-                .background(
-                    color = if (activeTab == "BUDGET") Color.White.copy(alpha = 0.15f) else Color.Transparent,
-                    shape = RoundedCornerShape(12.dp)
-                ),
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = Color.White,
-                unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                selectedTextColor = Color.White,
-                unselectedTextColor = Color.White.copy(alpha = 0.6f),
-                indicatorColor = Color.Transparent
-            )
-        )
+                NavigationBarItem(
+                    selected = activeTab == "BAZAR",
+                    onClick = { onTabSelected("BAZAR") },
+                    icon = { Icon(imageVector = Icons.Default.ShoppingCart, contentDescription = "Bazar", modifier = Modifier.size(22.dp)) },
+                    label = { Text("Bazar", fontSize = 10.sp, fontWeight = if (activeTab == "BAZAR") FontWeight.Bold else FontWeight.Medium) },
+                    colors = navItemColors
+                )
+
+                NavigationBarItem(
+                    selected = activeTab == "BUDGET",
+                    onClick = { onTabSelected("BUDGET") },
+                    icon = { Icon(imageVector = Icons.Default.PieChart, contentDescription = "Budget", modifier = Modifier.size(22.dp)) },
+                    label = { Text("Budget", fontSize = 10.sp, fontWeight = if (activeTab == "BUDGET") FontWeight.Bold else FontWeight.Medium) },
+                    colors = navItemColors
+                )
+            }
         }
     }
 }

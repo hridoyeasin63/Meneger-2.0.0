@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.MarketItem
 import com.example.ui.MarketViewModel
+import com.example.ui.components.heroWaveBackground
+import com.example.ui.theme.*
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -162,7 +164,7 @@ fun MarketApp(
             item(key = "bazar_summary_card") {
                 val differenceAbs = if (difference >= 0) difference else -difference
                 val displayDiffSymbol = if (difference >= 0) "+" else "-"
-                val diffColor = if (difference >= 0) Color(0xFF86EFAC) else Color(0xFFFCA5A5)
+                val diffColor = if (difference >= 0) HeroIncomeAccent else HeroExpenseAccent
                 val budgetProgress = if (totalTarget > 0) (totalActual / totalTarget).toFloat().coerceIn(0f, 1f) else 0f
 
                 Card(
@@ -171,13 +173,15 @@ fun MarketApp(
                         .padding(bottom = 8.dp)
                         .testTag("bazar_summary_card"),
                     shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = Color(0xFF0060A8)
-                    ),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                    colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+                    border = BorderStroke(1.dp, HeroCardBorder),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heroWaveBackground()
+                            .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Top section
@@ -191,7 +195,7 @@ fun MarketApp(
                                     text = "Total Market Spend (Actual)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = Color.White.copy(alpha = 0.85f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", totalActual)),
@@ -199,15 +203,16 @@ fun MarketApp(
                                         fontSize = 26.sp,
                                         fontWeight = FontWeight.Bold
                                     ),
-                                    color = Color.White
+                                    color = HeroOnSurface
                                 )
                             }
 
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color.White.copy(alpha = 0.2f)),
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(HeroGlassBg)
+                                    .border(1.dp, HeroGlassBorder, RoundedCornerShape(12.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("🛒", fontSize = 18.sp)
@@ -223,13 +228,13 @@ fun MarketApp(
                                 Text(
                                     text = "Target Budget",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White.copy(alpha = 0.8f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", totalTarget)),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = HeroOnSurface
                                 )
                             }
 
@@ -237,7 +242,7 @@ fun MarketApp(
                                 Text(
                                     text = "Difference",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White.copy(alpha = 0.8f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "$displayDiffSymbol৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", differenceAbs)),
@@ -258,13 +263,13 @@ fun MarketApp(
                                 Text(
                                     text = "Budget Usage",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.85f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "${(budgetProgress * 100).toInt()}%",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = HeroOnSurface
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
@@ -274,8 +279,8 @@ fun MarketApp(
                                     .fillMaxWidth()
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(3.dp)),
-                                color = Color(0xFF86EFAC),
-                                trackColor = Color.White.copy(alpha = 0.25f)
+                                color = if (budgetProgress > 0.9f) HeroExpenseAccent else HeroIncomeAccent,
+                                trackColor = HeroCardTrack
                             )
                         }
                     }
@@ -808,8 +813,8 @@ fun MarketApp(
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Color(0xFF0060A8),
-                                selectedLabelColor = Color.White
+                                selectedContainerColor = PrimaryContainerSoft,
+                                selectedLabelColor = PrimaryBlue
                             )
                         )
                     }
@@ -929,7 +934,7 @@ fun MarketApp(
                         showResetAllConfirmDialog = false
                         Toast.makeText(context, "All actual prices reset to ৳0", Toast.LENGTH_SHORT).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Reset All", fontWeight = FontWeight.Bold)
@@ -973,7 +978,7 @@ fun MarketApp(
                         showResetSelectedConfirmDialog = false
                         Toast.makeText(context, "Selected actual prices reset to ৳0", Toast.LENGTH_SHORT).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Reset Selected", fontWeight = FontWeight.Bold)
@@ -1197,17 +1202,16 @@ fun MarketItemRow(
         }
     }
 
-    // Background color of the card: white for active, darker muted gray/slate for disabled items
     val isPaid = item.actualPrice > 0.0
     val isActiveItem = item.isActive
-    val cardBgColor = if (isActiveItem) MaterialTheme.colorScheme.surface else Color(0xFFE2E8F0)
+    val cardBgColor = if (isActiveItem) SurfaceLight else Color(0xFFE3EEFF)
 
     val cardBorderColor = if (!isActiveItem) {
-        Color(0xFF94A3B8) // Visible darker border for inactive/disabled items
+        Color(0xFFACC8FA)
     } else if (isPaid) {
-        Color(0xFF10B981).copy(alpha = 0.5f) // Subtle green border for paid items
+        Color(0xFF10B981).copy(alpha = 0.55f)
     } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+        CardBorderSky
     }
 
     Card(
@@ -1327,8 +1331,8 @@ fun MarketItemRow(
                 Box(
                     modifier = Modifier
                         .background(
-                            color = if (isActiveItem) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f) else Color(0xFFCBD5E1),
-                            shape = RoundedCornerShape(4.dp)
+                            color = if (isActiveItem) PrimaryContainerSoft else Color(0xFFC5DCFF),
+                            shape = RoundedCornerShape(6.dp)
                         )
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
@@ -1336,7 +1340,7 @@ fun MarketItemRow(
                         text = item.quantity,
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                         fontWeight = FontWeight.Bold,
-                        color = if (isActiveItem) MaterialTheme.colorScheme.onSecondaryContainer else Color(0xFF475569)
+                        color = if (isActiveItem) OnPrimaryContainerSoft else Color(0xFF335285)
                     )
                 }
 
@@ -1446,10 +1450,10 @@ fun MarketItemRow(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (isActiveItem) MaterialTheme.colorScheme.background else Color(0xFFE2E8F0))
+                            .background(if (isActiveItem) PrimaryContainerSoft.copy(alpha = 0.65f) else Color(0xFFD5E5FF))
                             .border(
                                 width = 1.dp,
-                                color = if (isActiveItem) MaterialTheme.colorScheme.outline.copy(alpha = 0.25f) else Color(0xFFCBD5E1),
+                                color = if (isActiveItem) CardBorderSky else Color(0xFFACC8FA),
                                 shape = RoundedCornerShape(6.dp)
                             )
                             .clickable {
@@ -1493,7 +1497,7 @@ fun MarketItemRow(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .background(if (canMoveUp) SoftFabContainer else Color(0xFFE6EFFC))
                                     .clickable(enabled = canMoveUp) { onMoveToTop() }
                                     .testTag("move_to_top_${item.id}"),
                                 contentAlignment = Alignment.Center
@@ -1501,7 +1505,7 @@ fun MarketItemRow(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardDoubleArrowUp,
                                     contentDescription = "Move to Top",
-                                    tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                                    tint = if (canMoveUp) PrimaryBlue else Color(0xFF94A3B8),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -1509,7 +1513,7 @@ fun MarketItemRow(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .background(if (canMoveDown) SoftFabContainer else Color(0xFFE6EFFC))
                                     .clickable(enabled = canMoveDown) { onMoveToBottom() }
                                     .testTag("move_to_bottom_${item.id}"),
                                 contentAlignment = Alignment.Center
@@ -1517,7 +1521,7 @@ fun MarketItemRow(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardDoubleArrowDown,
                                     contentDescription = "Move to Bottom",
-                                    tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                                    tint = if (canMoveDown) PrimaryBlue else Color(0xFF94A3B8),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -1532,7 +1536,7 @@ fun MarketItemRow(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .background(if (canMoveUp) SoftFabContainer else Color(0xFFE6EFFC))
                                     .clickable(enabled = canMoveUp) { onMoveUp() }
                                     .testTag("move_up_${item.id}"),
                                 contentAlignment = Alignment.Center
@@ -1540,7 +1544,7 @@ fun MarketItemRow(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardArrowUp,
                                     contentDescription = "Move Up",
-                                    tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                                    tint = if (canMoveUp) PrimaryBlue else Color(0xFF94A3B8),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -1548,7 +1552,7 @@ fun MarketItemRow(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(RoundedCornerShape(5.dp))
-                                    .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                                    .background(if (canMoveDown) SoftFabContainer else Color(0xFFE6EFFC))
                                     .clickable(enabled = canMoveDown) { onMoveDown() }
                                     .testTag("move_down_${item.id}"),
                                 contentAlignment = Alignment.Center
@@ -1556,7 +1560,7 @@ fun MarketItemRow(
                                 Icon(
                                     imageVector = Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Move Down",
-                                    tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                                    tint = if (canMoveDown) PrimaryBlue else Color(0xFF94A3B8),
                                     modifier = Modifier.size(16.dp)
                                 )
                             }

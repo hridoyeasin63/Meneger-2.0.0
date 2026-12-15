@@ -20,7 +20,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -293,10 +298,10 @@ fun ExpenseItemCard(
             ),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = Color.White
+            containerColor = SurfaceLight
         ),
-        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        border = BorderStroke(1.dp, CardBorderSky),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Row(
             modifier = Modifier
@@ -399,14 +404,14 @@ fun ExpenseItemCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (canMoveUp) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                            .background(if (canMoveUp) SoftFabContainer else Color(0xFFE6EFFC))
                             .clickable(enabled = canMoveUp) { onMoveUp() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowUp,
                             contentDescription = "Move Up",
-                            tint = if (canMoveUp) Color.White else Color(0xFF94A3B8),
+                            tint = if (canMoveUp) PrimaryBlue else Color(0xFF94A3B8),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -415,14 +420,14 @@ fun ExpenseItemCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (canMoveDown) Color(0xFF0060A8) else Color(0xFFE2E8F0))
+                            .background(if (canMoveDown) SoftFabContainer else Color(0xFFE6EFFC))
                             .clickable(enabled = canMoveDown) { onMoveDown() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.KeyboardArrowDown,
                             contentDescription = "Move Down",
-                            tint = if (canMoveDown) Color.White else Color(0xFF94A3B8),
+                            tint = if (canMoveDown) PrimaryBlue else Color(0xFF94A3B8),
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -834,3 +839,124 @@ fun EmptyStateView(
         )
     }
 }
+
+fun Modifier.heroWaveBackground(): Modifier = this.drawWithCache {
+    val w = size.width
+    val h = size.height
+
+    val baseBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF5695FF),
+            Color(0xFF3978FA),
+            Color(0xFF2866EC)
+        ),
+        start = Offset.Zero,
+        end = Offset(w, h)
+    )
+
+    val ambientGlowBrush = Brush.radialGradient(
+        colors = listOf(
+            Color(0xFF9AC6FF).copy(alpha = 0.28f),
+            Color.Transparent
+        ),
+        center = Offset(w * 0.14f, h * 0.12f),
+        radius = maxOf(w, h) * 0.65f
+    )
+
+    val leftWavePath = Path().apply {
+        moveTo(0f, 0f)
+        lineTo(w * 0.11f, 0f)
+        cubicTo(
+            w * 0.24f, h * 0.23f,
+            w * 0.39f, h * 0.66f,
+            w * 0.74f, h
+        )
+        lineTo(0f, h)
+        close()
+    }
+    val leftWaveBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFFAAD1FF).copy(alpha = 0.34f),
+            Color(0xFF5E9DFF).copy(alpha = 0.15f),
+            Color(0xFF4284FC).copy(alpha = 0.04f)
+        ),
+        start = Offset(w * 0.28f, h * 0.18f),
+        end = Offset(0f, h * 0.88f)
+    )
+
+    val lowerLeftSwellPath = Path().apply {
+        moveTo(0f, h * 0.50f)
+        cubicTo(
+            w * 0.24f, h * 0.70f,
+            w * 0.45f, h * 0.87f,
+            w * 0.75f, h
+        )
+        lineTo(0f, h)
+        close()
+    }
+    val lowerLeftSwellBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF83B8FF).copy(alpha = 0.22f),
+            Color(0xFF4788FD).copy(alpha = 0.03f)
+        ),
+        start = Offset(0f, h * 0.50f),
+        end = Offset(w * 0.65f, h)
+    )
+
+    val rightUpperArcPath = Path().apply {
+        moveTo(w * 0.10f, h * 0.62f)
+        cubicTo(
+            w * 0.40f, h * 0.40f,
+            w * 0.70f, h * 0.19f,
+            w, h * 0.24f
+        )
+        lineTo(w, h)
+        lineTo(w * 0.56f, h)
+        close()
+    }
+    val rightUpperArcBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF1D52D8).copy(alpha = 0.18f),
+            Color(0xFF3E7EFB).copy(alpha = 0.06f)
+        ),
+        start = Offset(w * 0.50f, h * 0.24f),
+        end = Offset(w, h * 0.90f)
+    )
+
+    val rightInnerRibbonPath = Path().apply {
+        moveTo(w * 0.43f, h * 0.87f)
+        cubicTo(
+            w * 0.56f, h * 0.55f,
+            w * 0.78f, h * 0.28f,
+            w * 0.96f, h * 0.26f
+        )
+        lineTo(w, h * 0.27f)
+        cubicTo(
+            w * 0.82f, h * 0.54f,
+            w * 0.68f, h * 0.80f,
+            w * 0.60f, h
+        )
+        lineTo(w * 0.43f, h * 0.87f)
+        close()
+    }
+    val rightInnerRibbonBrush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF1A4FD4).copy(alpha = 0.24f),
+            Color(0xFF2D6BF0).copy(alpha = 0.07f)
+        ),
+        start = Offset(w * 0.72f, h * 0.30f),
+        end = Offset(w * 0.55f, h)
+    )
+
+    onDrawBehind {
+        scale(scaleX = -1f, scaleY = 1f, pivot = center) {
+            drawRect(brush = baseBrush)
+            drawRect(brush = ambientGlowBrush)
+            drawPath(path = rightUpperArcPath, brush = rightUpperArcBrush)
+            drawPath(path = rightInnerRibbonPath, brush = rightInnerRibbonBrush)
+            drawPath(path = leftWavePath, brush = leftWaveBrush)
+            drawPath(path = lowerLeftSwellPath, brush = lowerLeftSwellBrush)
+        }
+    }
+}
+

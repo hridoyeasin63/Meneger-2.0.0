@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">Meneger 2.0</string>
+    <string name="cd_open_calculator">Open mini calculator</string>
+    <string name="cd_calc_backspace">Backspace</string>
+    <string name="mini_calculator_title">Quick Calculator</string>
+    <string name="calc_apply">Use Amount</string>
+    <string name="calc_cancel">Close</string>
+    <string name="calc_error_label">Error</string>
+    <string name="calc_divide_zero_error">Cannot divide by zero</string>
+    <string name="calc_invalid_amount">Calculated amount must be greater than 0</string>
 </resources>

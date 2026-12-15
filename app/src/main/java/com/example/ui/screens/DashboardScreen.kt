@@ -3,7 +3,9 @@ package com.example.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,8 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.ExpenseEntity
 import com.example.ui.components.*
-import com.example.ui.theme.ExpenseRed
-import com.example.ui.theme.PrimaryBlue
+import com.example.ui.theme.*
 import com.example.ui.viewmodel.ExpenseViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,21 +92,24 @@ fun DashboardScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         floatingActionButton = {
             FloatingActionButton(
                 onClick = { showAddExpenseDialog = true },
-                containerColor = Color(0xFFD0E3FF),
-                contentColor = Color(0xFF001D36),
-                shape = RoundedCornerShape(18.dp),
+                containerColor = FabContainerColor,
+                contentColor = FabContentColor,
+                elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .size(56.dp)
+                    .border(1.dp, FabBorderColor, RoundedCornerShape(16.dp))
                     .testTag("add_expense_fab")
             ) {
                 Icon(
                     imageVector = Icons.Default.Add,
                     contentDescription = "Add New Expense",
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(26.dp)
                 )
             }
         }
@@ -125,14 +129,16 @@ fun DashboardScreen(
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
                         .testTag("summary_balance_card"),
-                    shape = RoundedCornerShape(28.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = Color(0xFF0060A8)
-                    ),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+                    border = BorderStroke(1.dp, HeroCardBorder),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heroWaveBackground()
+                            .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Top section: Remaining Balance (left), Category Dropdown Filter (middle top), Category Icon (right)
@@ -146,7 +152,7 @@ fun DashboardScreen(
                                     text = "Remaining Balance",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = Color.White.copy(alpha = 0.85f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "৳ %,d".format(remainingBalance.toLong()),
@@ -154,7 +160,7 @@ fun DashboardScreen(
                                         fontSize = 26.sp,
                                         fontWeight = FontWeight.Bold
                                     ),
-                                    color = if (remainingBalance < 0) Color(0xFFFFB4AB) else Color.White
+                                    color = if (remainingBalance < 0) HeroExpenseAccent else HeroOnSurface
                                 )
                             }
 
@@ -163,28 +169,29 @@ fun DashboardScreen(
                                 Surface(
                                     onClick = { filterExpanded = true },
                                     shape = RoundedCornerShape(20.dp),
-                                    color = Color.White.copy(alpha = 0.22f),
-                                    contentColor = Color.White,
+                                    color = HeroGlassBg,
+                                    contentColor = HeroOnSurface,
+                                    border = BorderStroke(1.dp, HeroGlassBorder),
                                     modifier = Modifier
-                                        .width(85.dp)
+                                        .width(88.dp)
                                         .testTag("category_filter_dropdown_button")
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.FilterList,
                                             contentDescription = "Filter",
-                                            tint = Color.White,
+                                            tint = HeroOnSurface,
                                             modifier = Modifier.size(13.dp)
                                         )
                                         Text(
                                             text = if (selectedCatId == -1L) "All" else selectedCategoryName,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = Color.White,
+                                            color = HeroOnSurface,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier
@@ -194,7 +201,7 @@ fun DashboardScreen(
                                         Icon(
                                             imageVector = Icons.Default.ArrowDropDown,
                                             contentDescription = null,
-                                            tint = Color.White,
+                                            tint = HeroOnSurfaceMuted,
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -247,8 +254,9 @@ fun DashboardScreen(
                             Box(
                                 modifier = Modifier
                                     .size(40.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color.White.copy(alpha = 0.2f))
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(HeroGlassBg)
+                                    .border(1.dp, HeroGlassBorder, RoundedCornerShape(12.dp))
                                     .clickable { onCategoryClick() }
                                     .testTag("summary_category_button"),
                                 contentAlignment = Alignment.Center
@@ -256,7 +264,7 @@ fun DashboardScreen(
                                 Icon(
                                     imageVector = Icons.Default.CreditCard,
                                     contentDescription = "Categories",
-                                    tint = Color.White,
+                                    tint = HeroOnSurface,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -271,13 +279,13 @@ fun DashboardScreen(
                                 Text(
                                     text = "Total Budget",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White.copy(alpha = 0.8f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "৳ %,d".format(totalBudget.toLong()),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = HeroOnSurface
                                 )
                             }
 
@@ -285,13 +293,13 @@ fun DashboardScreen(
                                 Text(
                                     text = "Total Spent",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White.copy(alpha = 0.8f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "৳ %,d".format(totalSpent.toLong()),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = HeroExpenseAccent
                                 )
                             }
                         }
@@ -306,13 +314,13 @@ fun DashboardScreen(
                                 Text(
                                     text = "Used",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.85f)
+                                    color = HeroOnSurfaceMuted
                                 )
                                 Text(
                                     text = "${percentageUsed.toInt()}%",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = HeroOnSurface
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))
@@ -322,8 +330,8 @@ fun DashboardScreen(
                                     .fillMaxWidth()
                                     .height(6.dp)
                                     .clip(CircleShape),
-                                color = Color(0xFF5A9BFF),
-                                trackColor = Color(0xFF00447C)
+                                color = if (percentageUsed > 85f) HeroExpenseAccent else HeroOnSurface,
+                                trackColor = HeroCardTrack
                             )
                         }
                     }

@@ -83,6 +83,9 @@ class FirestoreSyncRepository(
         }
     }
 
+    @Volatile
+    private var knownDocExistsUid: String? = null
+
     private fun requireUserId(): String {
         return auth?.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
@@ -96,6 +99,25 @@ class FirestoreSyncRepository(
         return try {
             val uid = requireUserId()
             val docRef = fs.collection("users").document(uid).collection("userData").document("sync")
+
+            val updateData = mapOf(
+                "dataJson" to dataJson,
+                "version" to 1L,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+
+            if (knownDocExistsUid == uid) {
+                try {
+                    docRef.update(updateData).await()
+                    return Result.success(Unit)
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) {
+                        throw e
+                    }
+                    knownDocExistsUid = null
+                }
+            }
+
             val snapshot = try {
                 docRef.get(Source.SERVER).await()
             } catch (e: CancellationException) {
@@ -114,13 +136,9 @@ class FirestoreSyncRepository(
                 )
                 docRef.set(data).await()
             } else {
-                val updateData = mapOf(
-                    "dataJson" to dataJson,
-                    "version" to 1L,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
                 docRef.update(updateData).await()
             }
+            knownDocExistsUid = uid
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -138,9 +156,11 @@ class FirestoreSyncRepository(
             val docRef = fs.collection("users").document(uid).collection("userData").document("sync")
             val snapshot = docRef.get(Source.SERVER).await()
             if (snapshot.exists()) {
+                knownDocExistsUid = uid
                 val dataJson = snapshot.getString("dataJson")
                 Result.success(dataJson)
             } else {
+                knownDocExistsUid = null
                 Result.success(null)
             }
         } catch (e: CancellationException) {
