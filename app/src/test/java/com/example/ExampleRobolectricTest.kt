@@ -13,7 +13,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class ExampleRobolectricTest {
 
   @Test
@@ -42,7 +42,7 @@ class ExampleRobolectricTest {
     val webClientId = MenegerApplication.getGoogleWebClientId(context)
     assertTrue("Web Client ID must not be blank", webClientId.isNotBlank())
     assertEquals(
-      "130566504336-0atgbvgvnc4o1og1tanifnl8ot2a1od5.apps.googleusercontent.com",
+      context.getString(R.string.default_web_client_id),
       webClientId
     )
   }

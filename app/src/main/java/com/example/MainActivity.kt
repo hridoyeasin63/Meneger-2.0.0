@@ -61,10 +61,16 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.room.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import com.google.firebase.auth.FirebaseAuth
@@ -275,12 +281,7 @@ class FinanceViewModel(
     val trashItems = dao.getAllTrashFlow()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
-            val cutoff = System.currentTimeMillis() - (48 * 60 * 60 * 1000L)
-            dao.autoPurgeOldTrash(cutoff)
-        }
-    }
+    // Initial trash purge is handled in unified init below
 
     fun deleteMarketItemToTrash(item: MarketItem) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -527,7 +528,23 @@ class FinanceViewModel(
     )
     var isSyncingFromCloud by mutableStateOf(false)
     var isConnectingToCloud by mutableStateOf(false)
+    var isPushingToCloud by mutableStateOf(false)
+    var cloudSyncStatusMessage by mutableStateOf<String?>(null)
+    var isCloudSyncError by mutableStateOf(false)
+    var lastCloudSyncTimeMs by mutableStateOf<Long?>(null)
+    var cloudToastEvent by mutableStateOf<Pair<Long, String>?>(null)
+    var pendingCloudConflictJson by mutableStateOf<String?>(null)
+
     val isLocalDataLoadedState = MutableStateFlow(false)
+
+    private val syncMutex = Mutex()
+    @Volatile private var isRestoringOrSyncing = false
+    @Volatile private var syncedCloudUid: String? = null
+    private var debouncedPushJob: Job? = null
+
+    private fun emitCloudToast(message: String) {
+        cloudToastEvent = System.currentTimeMillis() to message
+    }
 
     fun isLocalDataNotEmpty(): Boolean {
         return transactions.value.isNotEmpty() ||
@@ -536,35 +553,56 @@ class FinanceViewModel(
                 marketItems.value.isNotEmpty() ||
                 categories.value.isNotEmpty() ||
                 expenses.value.isNotEmpty() ||
-                (profile.value != null && (profile.value!!.openingBalance != 0.0 || profile.value!!.monthlySalary != 0.0))
+                (profile.value != null && (profile.value!!.openingBalance != 0.0 || profile.value!!.monthlySalary != 0.0 || profile.value!!.isSalaryIncluded))
+    }
+
+    private suspend fun hasMeaningfulLocalDataFromDb(): Boolean {
+        val txs = dao.getAllTransactionsFlow().first()
+        if (txs.isNotEmpty()) return true
+        val prs = dao.getAllPersonsFlow().first()
+        if (prs.isNotEmpty()) return true
+        val nts = dao.getAllNoticesFlow().first()
+        if (nts.isNotEmpty()) return true
+        val mkts = marketItemDao.getAllItems().first()
+        if (mkts.isNotEmpty()) return true
+        val cats = categoryDao?.getAllCategories()?.first() ?: emptyList()
+        if (cats.isNotEmpty()) return true
+        val exps = expenseDao?.getAllExpenses()?.first() ?: emptyList()
+        if (exps.isNotEmpty()) return true
+        val prof = dao.getProfile()
+        return prof != null && (prof.openingBalance != 0.0 || prof.monthlySalary != 0.0 || prof.isSalaryIncluded)
     }
 
     init {
-        // Wait for first emission from database before enabling auto-upload to cloud, and auto-restore if empty
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val dbTxsDef = async { dao.getAllTransactionsFlow().first() }
-                val dbPersonsDef = async { dao.getAllPersonsFlow().first() }
-                val dbNoticesDef = async { dao.getAllNoticesFlow().first() }
-                val dbMarketDef = async { marketItemDao.getAllItems().first() }
-                val dbCatsDef = async { categoryDao?.getAllCategories()?.first() ?: emptyList() }
-                val dbExpsDef = async { expenseDao?.getAllExpenses()?.first() ?: emptyList() }
+                // Purge old trash first
+                val cutoff = System.currentTimeMillis() - (48 * 60 * 60 * 1000L)
+                dao.autoPurgeOldTrash(cutoff)
 
-                val dbTxs = dbTxsDef.await()
-                val dbPersons = dbPersonsDef.await()
-                val dbNotices = dbNoticesDef.await()
-                val dbMarket = dbMarketDef.await()
-                val dbCats = dbCatsDef.await()
-                val dbExps = dbExpsDef.await()
-                val dbProf = dao.getProfileFlow().first()
-
-                val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
-                if (user != null) {
-                    val hasData = dbTxs.isNotEmpty() || dbPersons.isNotEmpty() || dbNotices.isNotEmpty() || dbMarket.isNotEmpty() || dbCats.isNotEmpty() || dbExps.isNotEmpty() || (dbProf != null && (dbProf.openingBalance != 0.0 || dbProf.monthlySalary != 0.0))
-                    if (!hasData) {
-                        syncFromCloud(user.uid)
+                // Ensure default profile row exists and populate input fields
+                val existingProfile = dao.getProfile()
+                if (existingProfile == null) {
+                    dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
+                } else {
+                    withContext(Dispatchers.Main) {
+                        openingBalanceInput = if (existingProfile.openingBalance == 0.0) "" else existingProfile.openingBalance.toString()
+                        monthlySalaryInput = if (existingProfile.monthlySalary == 0.0) "" else existingProfile.monthlySalary.toString()
                     }
                 }
+
+                // If user is already signed in on startup, await cloud sync BEFORE enabling auto-push
+                val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
+                if (user != null) {
+                    performSyncFromCloud(
+                        uid = user.uid,
+                        isManualRestore = false,
+                        fromSignIn = false,
+                        onComplete = null
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
@@ -572,7 +610,7 @@ class FinanceViewModel(
             }
         }
 
-        // Observe local database changes and upload to cloud if signed in
+        // Observe local database changes and schedule debounced cloud backup ONLY after cloud sync for active user completed
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val dbChanges = combine(
@@ -593,10 +631,13 @@ class FinanceViewModel(
                 combine(dbChanges, isLocalDataLoadedState) { changeTime, loaded ->
                     if (loaded) changeTime else 0L
                 }.collect { time ->
-                    if (time > 0L && !isSyncingFromCloud) {
-                        pushDataToCloud()
+                    val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
+                    if (time > 0L && user != null && !isRestoringOrSyncing && syncedCloudUid == user.uid) {
+                        scheduleCloudPush()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 t.printStackTrace()
             }
@@ -607,11 +648,15 @@ class FinanceViewModel(
             com.example.MenegerApplication.getFirebaseAuthSafe()?.addAuthStateListener { auth ->
                 try {
                     val user = auth.currentUser
-                    val oldUser = currentUserState
                     currentUserState = user
-                    if (user != null && oldUser?.uid != user.uid) {
-                        // User has signed in or switched, download from cloud
-                        syncFromCloud(user.uid)
+                    if (user != null) {
+                        if (syncedCloudUid != user.uid) {
+                            syncFromCloud(user.uid, isManualRestore = false, fromSignIn = true)
+                        }
+                    } else {
+                        syncedCloudUid = null
+                        cloudSyncStatusMessage = null
+                        isCloudSyncError = false
                     }
                 } catch (e: Throwable) {
                     e.printStackTrace()
@@ -622,32 +667,66 @@ class FinanceViewModel(
         }
     }
 
-    var isPushingToCloud by mutableStateOf(false)
+    private fun scheduleCloudPush() {
+        debouncedPushJob?.cancel()
+        debouncedPushJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(1200L)
+            pushDataToCloudInternal(isAutoPush = true, onComplete = null)
+        }
+    }
+
+    fun onUserAuthenticated(uid: String) {
+        if (syncedCloudUid != uid) {
+            syncFromCloud(uid, isManualRestore = false, fromSignIn = true)
+        }
+    }
 
     fun pushDataToCloud(showToast: Boolean = false, onComplete: ((Boolean, String?) -> Unit)? = null) {
-        viewModelScope.launch(Dispatchers.IO) {
+        if (showToast || onComplete != null) {
+            debouncedPushJob?.cancel()
+            viewModelScope.launch(Dispatchers.IO) {
+                pushDataToCloudInternal(isAutoPush = false, onComplete = onComplete)
+            }
+        } else {
+            val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
+            if (user != null && isLocalDataLoadedState.value && !isRestoringOrSyncing && syncedCloudUid == user.uid) {
+                scheduleCloudPush()
+            }
+        }
+    }
+
+    private suspend fun pushDataToCloudInternal(
+        isAutoPush: Boolean,
+        onComplete: ((Boolean, String?) -> Unit)?
+    ) {
+        syncMutex.withLock {
             try {
                 val user = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
                 if (user == null) {
                     withContext(Dispatchers.Main) {
-                        onComplete?.invoke(false, "User not signed in")
+                        onComplete?.invoke(false, "Google অ্যাকাউন্ট লগইন করা নেই")
                     }
-                    return@launch
+                    return
                 }
-                if (isSyncingFromCloud) {
-                    return@launch
+                if (isRestoringOrSyncing) {
+                    return
+                }
+                if (isAutoPush && syncedCloudUid != user.uid) {
+                    return
                 }
 
-                val json = generateBackupJsonString()
+                val json = generateBackupJsonFromDb(pretty = false)
                 if (json.isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        onComplete?.invoke(false, "No data to save")
+                        onComplete?.invoke(false, "সেভ করার মতো ডাটা নেই")
                     }
-                    return@launch
+                    return
                 }
 
                 withContext(Dispatchers.Main) {
                     isPushingToCloud = true
+                    isCloudSyncError = false
+                    cloudSyncStatusMessage = "ক্লাউডে ব্যাকআপ হচ্ছে..."
                 }
 
                 val repo = firestoreSyncRepository
@@ -656,96 +735,306 @@ class FinanceViewModel(
                     withContext(Dispatchers.Main) {
                         isPushingToCloud = false
                         if (result.isSuccess) {
+                            syncedCloudUid = user.uid
+                            lastCloudSyncTimeMs = System.currentTimeMillis()
+                            isCloudSyncError = false
+                            cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ আপডেটেড"
                             onComplete?.invoke(true, null)
                         } else {
-                            onComplete?.invoke(false, result.exceptionOrNull()?.localizedMessage)
+                            val err = result.exceptionOrNull()?.localizedMessage ?: "অজানা ত্রুটি"
+                            isCloudSyncError = true
+                            cloudSyncStatusMessage = "ব্যাকআপ ব্যর্থ: $err"
+                            onComplete?.invoke(false, err)
                         }
                     }
                 } else {
                     withContext(Dispatchers.Main) {
                         isPushingToCloud = false
+                        isCloudSyncError = true
+                        cloudSyncStatusMessage = "Firestore কনফিগার করা নেই"
                         onComplete?.invoke(false, "Firestore sync repository not initialized")
                     }
                 }
+            } catch (e: CancellationException) {
+                withContext(Dispatchers.Main) { isPushingToCloud = false }
+                throw e
             } catch (e: Throwable) {
                 withContext(Dispatchers.Main) {
                     isPushingToCloud = false
+                    isCloudSyncError = true
+                    cloudSyncStatusMessage = "ব্যাকআপ ব্যর্থ: ${e.message}"
                     onComplete?.invoke(false, e.message)
                 }
             }
         }
     }
 
-    fun syncFromCloud(uid: String) {
+    fun syncFromCloud(
+        uid: String,
+        isManualRestore: Boolean = true,
+        fromSignIn: Boolean = false,
+        onComplete: ((Boolean, String) -> Unit)? = null
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
+            performSyncFromCloud(
+                uid = uid,
+                isManualRestore = isManualRestore,
+                fromSignIn = fromSignIn,
+                onComplete = onComplete
+            )
+        }
+    }
+
+    private suspend fun performSyncFromCloud(
+        uid: String,
+        isManualRestore: Boolean,
+        fromSignIn: Boolean,
+        onComplete: ((Boolean, String) -> Unit)?
+    ) {
+        syncMutex.withLock {
             try {
                 withContext(Dispatchers.Main) {
                     isConnectingToCloud = true
+                    isCloudSyncError = false
+                    cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ খোঁজা হচ্ছে..."
                 }
+
                 val repo = firestoreSyncRepository
-                if (repo != null) {
-                    val result = repo.fetchUserData()
-                    val jsonText = result.getOrNull()
-                    if (jsonText != null && jsonText.isNotEmpty()) {
-                        isSyncingFromCloud = true
+                if (repo == null) {
+                    val msg = "Firebase Firestore সংযোগ পাওয়া যায়নি"
+                    withContext(Dispatchers.Main) {
+                        isConnectingToCloud = false
+                        isCloudSyncError = true
+                        cloudSyncStatusMessage = msg
+                        if (isManualRestore || fromSignIn) emitCloudToast(msg)
+                        onComplete?.invoke(false, msg)
+                    }
+                    return
+                }
+
+                val result = repo.fetchUserData()
+                if (result.isFailure) {
+                    val errMsg = result.exceptionOrNull()?.localizedMessage ?: "ইন্টারনেট বা Firebase সংযোগ ব্যর্থ"
+                    withContext(Dispatchers.Main) {
+                        isConnectingToCloud = false
+                        isCloudSyncError = true
+                        cloudSyncStatusMessage = "ক্লাউড রিস্টোর ব্যর্থ: $errMsg"
+                        if (isManualRestore || fromSignIn) {
+                            emitCloudToast("ক্লাউড রিস্টোর করা যায়নি: $errMsg")
+                        }
+                        onComplete?.invoke(false, errMsg)
+                    }
+                    return
+                }
+
+                val jsonText = result.getOrNull()
+                val hasLocal = hasMeaningfulLocalDataFromDb()
+
+                if (!jsonText.isNullOrBlank()) {
+                    if (isManualRestore || !hasLocal) {
+                        // Restore directly on fresh install/reinstall/new device or explicit Restore click
+                        isRestoringOrSyncing = true
+                        withContext(Dispatchers.Main) {
+                            isSyncingFromCloud = true
+                        }
+                        var restored = false
                         try {
-                            restoreFromJsonString(jsonText)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
+                            restored = restoreFromJsonString(jsonText)
+                            // Allow Room/DataStore flows to settle before enabling auto-push again
+                            delay(500L)
                         } finally {
-                            isSyncingFromCloud = false
+                            isRestoringOrSyncing = false
                             withContext(Dispatchers.Main) {
+                                isSyncingFromCloud = false
                                 isConnectingToCloud = false
                             }
                         }
-                    } else {
+
+                        if (restored) {
+                            syncedCloudUid = uid
+                            val msg = "ক্লাউড থেকে আপনার সব ডাটা রিস্টোর হয়েছে! 🎉"
+                            withContext(Dispatchers.Main) {
+                                lastCloudSyncTimeMs = System.currentTimeMillis()
+                                isCloudSyncError = false
+                                cloudSyncStatusMessage = "ক্লাউড থেকে রিস্টোর সম্পন্ন"
+                                emitCloudToast(msg)
+                                onComplete?.invoke(true, msg)
+                            }
+                        } else {
+                            val msg = "ক্লাউড ব্যাকআপ ডাটা পড়া যায়নি"
+                            withContext(Dispatchers.Main) {
+                                isCloudSyncError = true
+                                cloudSyncStatusMessage = msg
+                                emitCloudToast(msg)
+                                onComplete?.invoke(false, msg)
+                            }
+                        }
+                    } else if (fromSignIn) {
+                        // Both local device AND cloud have data when user actively signed in: ask user!
                         withContext(Dispatchers.Main) {
                             isConnectingToCloud = false
+                            pendingCloudConflictJson = jsonText
+                            cloudSyncStatusMessage = "ক্লাউড ব্যাকআপ পাওয়া গেছে (সিদ্ধান্ত নিন)"
+                            onComplete?.invoke(true, "ক্লাউডে সংরক্ষিত ডাটা পাওয়া গেছে")
                         }
-                        val localJson = generateBackupJsonString()
-                        if (localJson.isNotEmpty() && isLocalDataNotEmpty()) {
-                            repo.pushUserData(localJson)
+                    } else {
+                        // Cold start with existing signed-in user and existing local data: keep local & mark synced
+                        syncedCloudUid = uid
+                        withContext(Dispatchers.Main) {
+                            isConnectingToCloud = false
+                            lastCloudSyncTimeMs = System.currentTimeMillis()
+                            isCloudSyncError = false
+                            cloudSyncStatusMessage = "ক্লাউড সিঙ্ক সক্রিয়"
+                            onComplete?.invoke(true, "ক্লাউড সিঙ্ক সক্রিয়")
                         }
                     }
                 } else {
-                    withContext(Dispatchers.Main) {
-                        isConnectingToCloud = false
+                    // No cloud backup exists yet for this account
+                    syncedCloudUid = uid
+                    if (!isManualRestore && hasLocal) {
+                        val localJson = generateBackupJsonFromDb(pretty = false)
+                        val pushRes = if (localJson.isNotEmpty()) repo.pushUserData(localJson) else Result.success(Unit)
+                        withContext(Dispatchers.Main) {
+                            isConnectingToCloud = false
+                            if (pushRes.isSuccess) {
+                                lastCloudSyncTimeMs = System.currentTimeMillis()
+                                isCloudSyncError = false
+                                cloudSyncStatusMessage = "লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে"
+                                if (fromSignIn) emitCloudToast("লোকাল ডাটা ক্লাউডে ব্যাকআপ করা হয়েছে! ☁️")
+                                onComplete?.invoke(true, "লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে")
+                            } else {
+                                val err = pushRes.exceptionOrNull()?.localizedMessage ?: "ব্যাকআপ ব্যর্থ"
+                                isCloudSyncError = true
+                                cloudSyncStatusMessage = "ব্যাকআপ ব্যর্থ: $err"
+                                onComplete?.invoke(false, err)
+                            }
+                        }
+                    } else {
+                        val msg = if (isManualRestore) {
+                            "এই জিমেইল অ্যাকাউন্টে কোনো ক্লাউড ব্যাকআপ পাওয়া যায়নি!"
+                        } else {
+                            "নতুন ক্লাউড ব্যাকআপ প্রস্তুত"
+                        }
+                        withContext(Dispatchers.Main) {
+                            isConnectingToCloud = false
+                            isCloudSyncError = false
+                            cloudSyncStatusMessage = msg
+                            if (isManualRestore) emitCloudToast(msg)
+                            onComplete?.invoke(false, msg)
+                        }
                     }
                 }
+            } catch (e: CancellationException) {
+                isRestoringOrSyncing = false
+                withContext(Dispatchers.Main) {
+                    isSyncingFromCloud = false
+                    isConnectingToCloud = false
+                }
+                throw e
             } catch (e: Throwable) {
                 e.printStackTrace()
+                isRestoringOrSyncing = false
+                val msg = e.localizedMessage ?: "ক্লাউড সিঙ্ক ব্যর্থ হয়েছে"
                 withContext(Dispatchers.Main) {
+                    isSyncingFromCloud = false
                     isConnectingToCloud = false
+                    isCloudSyncError = true
+                    cloudSyncStatusMessage = "ত্রুটি: $msg"
+                    if (isManualRestore || fromSignIn) emitCloudToast("ক্লাউড রিস্টোর ব্যর্থ: $msg")
+                    onComplete?.invoke(false, msg)
                 }
             }
         }
     }
 
-    fun logoutAndClearLocal(onComplete: () -> Unit = {}) {
+    fun resolveCloudConflictRestoreCloud() {
+        val json = pendingCloudConflictJson ?: return
+        pendingCloudConflictJson = null
+        val uid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null } ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            isSyncingFromCloud = true
-            try {
-                dao.clearTransactions()
-                dao.clearPersons()
-                dao.clearNotices()
-                dao.clearProfile()
-                marketItemDao.clearAllItems()
-                categoryDao?.deleteAllCategories()
-                expenseDao?.deleteAllExpenses()
-                userPreferencesRepository?.clearAllPreferences()
-                dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                isSyncingFromCloud = false
-                try {
-                    com.example.MenegerApplication.getFirebaseAuthSafe()?.signOut()
-                } catch (e: Throwable) {
-                    e.printStackTrace()
-                }
-                currentUserState = null
+            syncMutex.withLock {
+                isRestoringOrSyncing = true
                 withContext(Dispatchers.Main) {
-                    onComplete()
+                    isSyncingFromCloud = true
+                    isConnectingToCloud = true
+                }
+                var restored = false
+                try {
+                    restored = restoreFromJsonString(json)
+                    delay(500L)
+                } finally {
+                    isRestoringOrSyncing = false
+                    withContext(Dispatchers.Main) {
+                        isSyncingFromCloud = false
+                        isConnectingToCloud = false
+                    }
+                }
+                if (restored) {
+                    syncedCloudUid = uid
+                    withContext(Dispatchers.Main) {
+                        lastCloudSyncTimeMs = System.currentTimeMillis()
+                        isCloudSyncError = false
+                        cloudSyncStatusMessage = "ক্লাউড থেকে রিস্টোর সম্পন্ন"
+                        emitCloudToast("ক্লাউড থেকে আপনার সব ডাটা রিস্টোর হয়েছে! 🎉")
+                    }
+                }
+            }
+        }
+    }
+
+    fun resolveCloudConflictKeepLocal() {
+        pendingCloudConflictJson = null
+        val uid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null } ?: return
+        syncedCloudUid = uid
+        pushDataToCloud(showToast = true) { success, err ->
+            if (success) {
+                emitCloudToast("বর্তমান লোকাল ডাটা ক্লাউডে ব্যাকআপ হয়েছে! ☁️")
+            } else {
+                emitCloudToast("ব্যাকআপ ব্যর্থ: ${err ?: "অজানা ত্রুটি"}")
+            }
+        }
+    }
+
+    fun logoutAndClearLocal(onComplete: () -> Unit = {}) {
+        debouncedPushJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                isRestoringOrSyncing = true
+                withContext(Dispatchers.Main) {
+                    isSyncingFromCloud = true
+                }
+                try {
+                    dao.clearTransactions()
+                    dao.clearPersons()
+                    dao.clearNotices()
+                    dao.clearProfile()
+                    dao.clearAllTrash()
+                    marketItemDao.clearAllItems()
+                    categoryDao?.deleteAllCategories()
+                    expenseDao?.deleteAllExpenses()
+                    userPreferencesRepository?.clearAllPreferences()
+                    dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                } finally {
+                    syncedCloudUid = null
+                    isRestoringOrSyncing = false
+                    try {
+                        com.example.MenegerApplication.getFirebaseAuthSafe()?.signOut()
+                    } catch (e: Throwable) {
+                        e.printStackTrace()
+                    }
+                    withContext(Dispatchers.Main) {
+                        isSyncingFromCloud = false
+                        pendingCloudConflictJson = null
+                        cloudSyncStatusMessage = null
+                        lastCloudSyncTimeMs = null
+                        isCloudSyncError = false
+                        openingBalanceInput = ""
+                        monthlySalaryInput = ""
+                        currentUserState = null
+                        onComplete()
+                    }
                 }
             }
         }
@@ -809,13 +1098,53 @@ class FinanceViewModel(
     var backupJsonText by mutableStateOf("")
     var restoreInputText by mutableStateOf("")
 
+    suspend fun generateBackupJsonFromDb(pretty: Boolean = false): String {
+        return try {
+            val p = dao.getProfile()
+            val prs = dao.getAllPersonsFlow().first()
+            val txs = dao.getAllTransactionsFlow().first()
+            val nts = dao.getAllNoticesFlow().first()
+            val mkts = marketItemDao.getAllItems().first()
+            val cats = categoryDao?.getAllCategories()?.first() ?: emptyList()
+            val exps = expenseDao?.getAllExpenses()?.first() ?: emptyList()
+            val prefs = userPreferencesRepository?.userPreferencesFlow?.first() ?: UserPreferences()
+            serializeBackupJson(p, prs, txs, nts, mkts, cats, exps, prefs, pretty)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            ""
+        }
+    }
+
     fun generateBackupJsonString(): String {
+        return serializeBackupJson(
+            p = profile.value,
+            prs = persons.value,
+            txs = transactions.value,
+            nts = notices.value,
+            mkts = marketItems.value,
+            cats = categories.value,
+            exps = expenses.value,
+            prefs = userPreferences.value,
+            pretty = true
+        )
+    }
+
+    private fun serializeBackupJson(
+        p: ProfileEntity?,
+        prs: List<PersonEntity>,
+        txs: List<TransactionEntity>,
+        nts: List<NoticeEntity>,
+        mkts: List<MarketItem>,
+        cats: List<com.example.data.local.entity.CategoryEntity>,
+        exps: List<com.example.data.local.entity.ExpenseEntity>,
+        prefs: UserPreferences,
+        pretty: Boolean
+    ): String {
         return try {
             val rootObj = JSONObject()
             rootObj.put("version", 1)
 
             // 1. Profile
-            val p = profile.value
             if (p != null) {
                 val pObj = JSONObject()
                 pObj.put("id", p.id)
@@ -827,7 +1156,7 @@ class FinanceViewModel(
 
             // 2. Persons
             val personsArray = JSONArray()
-            persons.value.forEach { person ->
+            prs.forEach { person ->
                 val personObj = JSONObject()
                 personObj.put("id", person.id)
                 personObj.put("name", person.name)
@@ -837,7 +1166,7 @@ class FinanceViewModel(
 
             // 3. Transactions
             val txArray = JSONArray()
-            transactions.value.forEach { tx ->
+            txs.forEach { tx ->
                 val txObj = JSONObject()
                 txObj.put("id", tx.id)
                 txObj.put("amount", tx.amount)
@@ -855,7 +1184,7 @@ class FinanceViewModel(
 
             // 4. Notices
             val noticesArray = JSONArray()
-            notices.value.forEach { notice ->
+            nts.forEach { notice ->
                 val noticeObj = JSONObject()
                 noticeObj.put("id", notice.id)
                 noticeObj.put("content", notice.content)
@@ -867,7 +1196,7 @@ class FinanceViewModel(
 
             // 5. Market Items (Bazaar)
             val marketItemsArray = JSONArray()
-            marketItems.value.forEach { item ->
+            mkts.forEach { item ->
                 val itemObj = JSONObject()
                 itemObj.put("id", item.id)
                 itemObj.put("description", item.description)
@@ -882,7 +1211,7 @@ class FinanceViewModel(
 
             // 6. Categories
             val categoriesArray = JSONArray()
-            categories.value.forEach { cat ->
+            cats.forEach { cat ->
                 val catObj = JSONObject()
                 catObj.put("id", cat.id)
                 catObj.put("name", cat.name)
@@ -893,7 +1222,7 @@ class FinanceViewModel(
 
             // 7. Expenses
             val expensesArray = JSONArray()
-            expenses.value.forEach { exp ->
+            exps.forEach { exp ->
                 val expObj = JSONObject()
                 expObj.put("id", exp.id)
                 expObj.put("description", exp.description)
@@ -905,7 +1234,6 @@ class FinanceViewModel(
             rootObj.put("expenses", expensesArray)
 
             // 8. User Preferences
-            val prefs = userPreferences.value
             val prefObj = JSONObject()
             prefObj.put("isDarkMode", prefs.isDarkMode)
             prefObj.put("currencySymbol", prefs.currencySymbol)
@@ -913,7 +1241,7 @@ class FinanceViewModel(
             prefObj.put("selectedCategoryFilter", prefs.selectedCategoryFilter)
             rootObj.put("user_preferences", prefObj)
 
-            rootObj.toString(2)
+            if (pretty) rootObj.toString(2) else rootObj.toString()
         } catch (e: Exception) {
             ""
         }
@@ -946,17 +1274,21 @@ class FinanceViewModel(
                 expenseDao?.deleteAllExpenses()
 
                 // 1. Restore Profile
-                if (rootObj.has("profile")) {
+                val restoredProfile = if (rootObj.has("profile")) {
                     val pObj = rootObj.getJSONObject("profile")
-                    val profileEntity = ProfileEntity(
+                    ProfileEntity(
                         id = pObj.optInt("id", 1),
                         openingBalance = pObj.optDouble("openingBalance", 0.0),
                         monthlySalary = pObj.optDouble("monthlySalary", 0.0),
                         isSalaryIncluded = pObj.optBoolean("isSalaryIncluded", false)
                     )
-                    dao.insertProfile(profileEntity)
                 } else {
-                    dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
+                    ProfileEntity(1, 0.0, 0.0, false)
+                }
+                dao.insertProfile(restoredProfile)
+                withContext(Dispatchers.Main) {
+                    openingBalanceInput = if (restoredProfile.openingBalance == 0.0) "" else restoredProfile.openingBalance.toString()
+                    monthlySalaryInput = if (restoredProfile.monthlySalary == 0.0) "" else restoredProfile.monthlySalary.toString()
                 }
 
                 // 2. Restore Persons
@@ -1028,40 +1360,63 @@ class FinanceViewModel(
                     }
                 }
 
-                // 6. Restore Categories
+                // 6. Restore Categories (deduplicated by name, preserving IDs)
+                val restoredCategoryIds = mutableSetOf<Long>()
                 if (rootObj.has("categories") && categoryDao != null) {
                     val catArray = rootObj.getJSONArray("categories")
                     val catList = mutableListOf<com.example.data.local.entity.CategoryEntity>()
+                    val seenNames = mutableSetOf<String>()
                     for (i in 0 until catArray.length()) {
                         val cObj = catArray.getJSONObject(i)
-                        catList.add(
-                            com.example.data.local.entity.CategoryEntity(
-                                id = cObj.optLong("id", 0L),
-                                name = cObj.optString("name", "General"),
-                                budget = cObj.optDouble("budget", 0.0)
+                        val name = cObj.optString("name", "General").trim().ifEmpty { "General" }
+                        if (seenNames.add(name.lowercase())) {
+                            val id = cObj.optLong("id", 0L)
+                            catList.add(
+                                com.example.data.local.entity.CategoryEntity(
+                                    id = id,
+                                    name = name,
+                                    budget = cObj.optDouble("budget", 0.0)
+                                )
                             )
-                        )
+                            if (id > 0L) restoredCategoryIds.add(id)
+                        }
                     }
-                    categoryDao.insertCategories(catList)
+                    if (catList.isNotEmpty()) {
+                        categoryDao.insertCategories(catList)
+                        categoryDao.getAllCategories().first().forEach { restoredCategoryIds.add(it.id) }
+                    }
                 }
 
-                // 7. Restore Expenses
-                if (rootObj.has("expenses") && expenseDao != null) {
+                // 7. Restore Expenses (guard against orphaned ForeignKey categoryId)
+                if (rootObj.has("expenses") && expenseDao != null && categoryDao != null) {
                     val expArray = rootObj.getJSONArray("expenses")
                     val expList = mutableListOf<com.example.data.local.entity.ExpenseEntity>()
+                    var fallbackCatId: Long? = restoredCategoryIds.firstOrNull()
                     for (i in 0 until expArray.length()) {
                         val eObj = expArray.getJSONObject(i)
+                        var catId = eObj.optLong("categoryId", 0L)
+                        if (catId !in restoredCategoryIds) {
+                            if (fallbackCatId == null) {
+                                fallbackCatId = categoryDao.insertCategory(
+                                    com.example.data.local.entity.CategoryEntity(name = "General", budget = 0.0)
+                                )
+                                restoredCategoryIds.add(fallbackCatId)
+                            }
+                            catId = fallbackCatId
+                        }
                         expList.add(
                             com.example.data.local.entity.ExpenseEntity(
                                 id = eObj.optLong("id", 0L),
                                 description = eObj.optString("description", ""),
                                 amount = eObj.optDouble("amount", 0.0),
                                 date = eObj.optLong("date", System.currentTimeMillis()),
-                                categoryId = eObj.optLong("categoryId", 0L)
+                                categoryId = catId
                             )
                         )
                     }
-                    expenseDao.insertExpenses(expList)
+                    if (expList.isNotEmpty()) {
+                        expenseDao.insertExpenses(expList)
+                    }
                 }
 
                 // 8. Restore Preferences
@@ -1186,21 +1541,6 @@ class FinanceViewModel(
 
     init {
         resetTrackerFormDateTime()
-        viewModelScope.launch {
-            val existing = dao.getProfile()
-            if (existing == null) {
-                dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
-            } else {
-                openingBalanceInput = if (existing.openingBalance == 0.0) "" else existing.openingBalance.toString()
-                monthlySalaryInput = if (existing.monthlySalary == 0.0) "" else existing.monthlySalary.toString()
-            }
-            try {
-                val list = dao.getAllPersonsFlow().first()
-                // Do not insert "সাধারণ" default person anymore
-            } catch (e: Exception) {
-                // Ignore
-            }
-        }
     }
 
     fun resetTrackerFormDateTime() {
@@ -1672,6 +2012,53 @@ fun FinanceApp(
                 undoAction()
             }
         }
+    }
+
+    val cloudToastEvent = viewModel.cloudToastEvent
+    LaunchedEffect(cloudToastEvent) {
+        val msg = cloudToastEvent?.second
+        if (!msg.isNullOrBlank()) {
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    if (viewModel.pendingCloudConflictJson != null) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = {
+                Text(
+                    text = "ক্লাউড ব্যাকআপ পাওয়া গেছে ☁️",
+                    color = Color(0xFF0F172A),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "আপনার এই Google অ্যাকাউন্টে আগে থেকে সেভ করা ক্লাউড ব্যাকআপ রয়েছে এবং এই ডিভাইসেও কিছু লোকাল ডাটা আছে। কোনটি রাখতে চান?",
+                    color = Color(0xFF475569),
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.resolveCloudConflictRestoreCloud() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))
+                ) {
+                    Text("ক্লাউড রিস্টোর করুন", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.resolveCloudConflictKeepLocal() }
+                ) {
+                    Text("বর্তমান ডাটা রাখুন", color = Color(0xFF64748B), fontWeight = FontWeight.SemiBold)
+                }
+            },
+            containerColor = Color.White,
+            shape = RoundedCornerShape(16.dp)
+        )
     }
 
     if (viewModel.showDeleteConfirmDialog) {
@@ -2309,6 +2696,10 @@ fun AppHeader(
             return
         }
         val clientId = com.example.MenegerApplication.getGoogleWebClientId(context)
+        if (clientId.isBlank()) {
+            Toast.makeText(context, "Google Sign-In configuration missing (google-services.json)", Toast.LENGTH_LONG).show()
+            return
+        }
 
         isSigningIn = true
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -2334,7 +2725,11 @@ fun AppHeader(
                         return@launch
                     }
                     auth.signInWithCredential(authCredential).await()
-                    viewModel.currentUserState = try { auth.currentUser } catch (e: Throwable) { null }
+                    val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
+                    viewModel.currentUserState = signedInUser
+                    if (signedInUser != null) {
+                        viewModel.onUserAuthenticated(signedInUser.uid)
+                    }
                     Toast.makeText(context, "Signed in successfully! 🎉", Toast.LENGTH_SHORT).show()
                     showAuthDialog = false
                 } else {
@@ -2342,6 +2737,8 @@ fun AppHeader(
                 }
             } catch (e: GetCredentialCancellationException) {
                 android.util.Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 android.util.Log.e("Auth", "Google Sign-In failed", e)
                 Toast.makeText(context, "Sign-in failed: ${e.localizedMessage ?: e.message}", Toast.LENGTH_LONG).show()
@@ -2357,6 +2754,7 @@ fun AppHeader(
             val user = try { auth.currentUser } catch (e: Throwable) { null }
             if (user != null) {
                 viewModel.currentUserState = user
+                viewModel.onUserAuthenticated(user.uid)
             } else {
                 val cm = credentialManager ?: return@LaunchedEffect
                 val activity = context.findActivity() ?: return@LaunchedEffect
@@ -2374,10 +2772,16 @@ fun AppHeader(
                         val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
                         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
                         auth.signInWithCredential(authCredential).await()
-                        viewModel.currentUserState = try { auth.currentUser } catch (e: Throwable) { null }
+                        val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
+                        viewModel.currentUserState = signedInUser
+                        if (signedInUser != null) {
+                            viewModel.onUserAuthenticated(signedInUser.uid)
+                        }
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             // Silently ignore silent auto-sign in failure on launch
             android.util.Log.d("Auth", "Silent auto-sign in skipped: ${t.message}")
@@ -2790,21 +3194,42 @@ fun AppHeader(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.SpaceBetween
                                                 ) {
+                                                    val statusDotColor = when {
+                                                        currentUser == null -> Color(0xFFF59E0B)
+                                                        viewModel.isCloudSyncError -> Color(0xFFEF4444)
+                                                        viewModel.isConnectingToCloud || viewModel.isPushingToCloud || viewModel.isSyncingFromCloud -> Color(0xFF38BDF8)
+                                                        else -> Color(0xFF22C55E)
+                                                    }
+                                                    val statusLabel = when {
+                                                        currentUser == null -> "Offline / Local Mode"
+                                                        viewModel.isConnectingToCloud || viewModel.isSyncingFromCloud -> "Restoring from Cloud..."
+                                                        viewModel.isPushingToCloud -> "Backing up to Cloud..."
+                                                        !viewModel.cloudSyncStatusMessage.isNullOrBlank() -> viewModel.cloudSyncStatusMessage!!
+                                                        else -> "Cloud Sync Active"
+                                                    }
+                                                    val statusTextColor = when {
+                                                        currentUser == null -> Color(0xFF64748B)
+                                                        viewModel.isCloudSyncError -> Color(0xFFFCA5A5)
+                                                        else -> Color(0xFF86EFAC)
+                                                    }
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier.weight(1f)
                                                     ) {
                                                         Box(
                                                             modifier = Modifier
                                                                 .size(8.dp)
                                                                 .clip(CircleShape)
-                                                                .background(if (currentUser != null) Color(0xFF22C55E) else Color(0xFFF59E0B))
+                                                                .background(statusDotColor)
                                                         )
                                                         Text(
-                                                            text = if (currentUser != null) "Cloud Sync Active" else "Offline / Local Mode",
+                                                            text = statusLabel,
                                                             fontSize = 11.sp,
                                                             fontWeight = FontWeight.Medium,
-                                                            color = if (currentUser != null) Color(0xFF86EFAC) else Color(0xFF64748B)
+                                                            color = statusTextColor,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
 
@@ -2883,8 +3308,14 @@ fun AppHeader(
                                             ) {
                                                 closeDrawer()
                                                 if (currentUser != null) {
-                                                    viewModel.syncFromCloud(currentUser.uid)
-                                                    Toast.makeText(context, "Syncing data from cloud... 🔄", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, "ক্লাউড থেকে ডাটা খোঁজা হচ্ছে... 🔄", Toast.LENGTH_SHORT).show()
+                                                    viewModel.syncFromCloud(
+                                                        uid = currentUser.uid,
+                                                        isManualRestore = true,
+                                                        fromSignIn = false
+                                                    ) { _, msg ->
+                                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                    }
                                                 } else {
                                                     Toast.makeText(context, "Please sign in with Google to sync data", Toast.LENGTH_LONG).show()
                                                 }
@@ -3000,9 +3431,13 @@ fun AppHeader(
                                                     value = sha256,
                                                     context = context
                                                 )
+                                                val firebaseProjectId = remember {
+                                                    com.example.MenegerApplication.getFirebaseAppSafe(context)?.options?.projectId
+                                                        ?: "Not configured"
+                                                }
                                                 ModernCredentialRow(
                                                     label = "Firebase Project ID",
-                                                    value = "master-63",
+                                                    value = firebaseProjectId,
                                                     context = context
                                                 )
                                             }
