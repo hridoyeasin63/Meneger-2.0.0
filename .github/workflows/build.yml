@@ -41,6 +41,19 @@ jobs:
           echo "Verifying fixed debug keystore fingerprints:"
           keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:"
 
+      - name: Restore google-services.json
+        env:
+          SECRET_GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ ! -f app/google-services.json ]; then
+            if [ -n "$SECRET_GOOGLE_SERVICES_JSON" ]; then
+              printf '%s' "$SECRET_GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' 'ewogICJwcm9qZWN0X2luZm8iOiB7CiAgICAicHJvamVjdF9udW1iZXIiOiAiMTAxNTUwOTEyNzU5MiIsCiAgICAicHJvamVjdF9pZCI6ICJnZW4tbGFuZy1jbGllbnQtMDEyNzgzMjI0OSIsCiAgICAic3RvcmFnZV9idWNrZXQiOiAiZ2VuLWxhbmctY2xpZW50LTAxMjc4MzIyNDkuZmlyZWJhc2VzdG9yYWdlLmFwcCIKICB9LAogICJjbGllbnQiOiBbCiAgICB7CiAgICAgICJjbGllbnRfaW5mbyI6IHsKICAgICAgICAibW9iaWxlc2RrX2FwcF9pZCI6ICIxOjEwMTU1MDkxMjc1OTI6YW5kcm9pZDo5ZGZkMDViNjgwMmFjODE4YWM0ZDlkIiwKICAgICAgICAiYW5kcm9pZF9jbGllbnRfaW5mbyI6IHsKICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm1lbmVnZXIyLmhyaWRveSIKICAgICAgICB9CiAgICAgIH0sCiAgICAgICJvYXV0aF9jbGllbnQiOiBbCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMDE1NTA5MTI3NTkyLWE2Ymdra3ZldHZ0ZHU5dnF2aDdxYXZuOGY2aGgxMzQ0LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDEsCiAgICAgICAgICAiYW5kcm9pZF9pbmZvIjogewogICAgICAgICAgICAicGFja2FnZV9uYW1lIjogImNvbS5haXN0dWRpby5tZW5lZ2VyMi5ocmlkb3kiLAogICAgICAgICAgICAiY2VydGlmaWNhdGVfaGFzaCI6ICJmZDNiZWQzZjE5N2JlYmU5N2JlMTM5ZTY4MmI4Mjc1ODE0OTM5Yjk4IgogICAgICAgICAgfQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMDE1NTA5MTI3NTkyLXQzNWE0YjdqdTZpZWlmZmQ1cmQxdjlmNm5kMWRwYTJtLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDMKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJhcGlfa2V5IjogWwogICAgICAgIHsKICAgICAgICAgICJjdXJyZW50X2tleSI6ICJBSXphU3lEdVg1NGxucmdDbFVYbVFtX0dVTEp5LVhIMFZBR0IyakkiCiAgICAgICAgfQogICAgICBdLAogICAgICAic2VydmljZXMiOiB7CiAgICAgICAgImFwcGludml0ZV9zZXJ2aWNlIjogewogICAgICAgICAgIm90aGVyX3BsYXRmb3JtX29hdXRoX2NsaWVudCI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJjbGllbnRfaWQiOiAiMTAxNTUwOTEyNzU5Mi10MzVhNGI3anU2aWVpZmZkNXJkMXY5ZjZuZDFkcGEybS5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAgICAgImNsaWVudF90eXBlIjogMwogICAgICAgICAgICB9CiAgICAgICAgICBdCiAgICAgICAgfQogICAgICB9CiAgICB9CiAgXSwKICAiY29uZmlndXJhdGlvbl92ZXJzaW9uIjogIjEiCn0=' | base64 -d > app/google-services.json
+            fi
+          fi
+          ls -lh app/google-services.json
+
       - name: Ensure environment file exists
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
