@@ -62,17 +62,36 @@ fun handleFirestoreError(error: Throwable, operation: OperationType, path: Strin
     }
 }
 
-class FirestoreSyncRepository(
-    private val firestore: FirebaseFirestore?,
-    private val auth: FirebaseAuth? = null
+class FirestoreSyncRepository private constructor(
+    private val firestoreProvider: () -> FirebaseFirestore?,
+    private val authProvider: () -> FirebaseAuth?
 ) {
-    constructor(context: Context) : this(
-        resolveFirestore(context),
-        resolveAuth(context)
+    constructor(
+        firestore: FirebaseFirestore?,
+        auth: FirebaseAuth? = null
+    ) : this(
+        firestoreProvider = { firestore },
+        authProvider = { auth }
     )
+
+    constructor(context: Context) : this(
+        firestoreProvider = lazyProvider { resolveFirestore(context.applicationContext) },
+        authProvider = lazyProvider { resolveAuth(context.applicationContext) }
+    )
+
+    private val firestore: FirebaseFirestore?
+        get() = firestoreProvider()
+
+    private val auth: FirebaseAuth?
+        get() = authProvider()
 
     companion object {
         private const val MAX_JSON_BYTES = 1_048_576
+
+        private fun <T> lazyProvider(initializer: () -> T): () -> T {
+            val lazyValue = lazy(LazyThreadSafetyMode.SYNCHRONIZED, initializer)
+            return { lazyValue.value }
+        }
 
         private fun resolveFirestore(context: Context): FirebaseFirestore? {
             return MenegerApplication.getFirebaseFirestoreSafe(context)

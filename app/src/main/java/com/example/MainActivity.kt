@@ -740,15 +740,21 @@ class FinanceViewModel(
     }
 
     init {
-        savedAccounts = loadSavedAccounts()
         val startupUser = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
         lastObservedAuthUid = startupUser?.uid
-        if (startupUser != null) {
-            upsertSavedAccount(startupUser)
-        }
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val loadedAccounts = loadSavedAccounts()
+                withContext(Dispatchers.Main) {
+                    if (savedAccounts.isEmpty()) {
+                        savedAccounts = loadedAccounts
+                    }
+                    if (startupUser != null) {
+                        upsertSavedAccount(startupUser)
+                    }
+                }
+
                 // Purge old trash first
                 val cutoff = System.currentTimeMillis() - (48 * 60 * 60 * 1000L)
                 dao.autoPurgeOldTrash(cutoff)
@@ -2264,13 +2270,32 @@ class FinanceViewModelFactory(
     }
 }
 
-fun Context.findActivity(): Activity? {
-    var current = this
-    while (current is android.content.ContextWrapper) {
-        if (current is Activity) return current
-        current = current.baseContext
+tailrec fun Context?.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+fun getAppSigningSha1(context: Context): String? {
+    return try {
+        val pm = context.packageManager
+        val pkgName = context.packageName
+        val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
+            val signingInfo = info.signingInfo
+            if (signingInfo == null) emptyArray()
+            else if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES).signatures ?: emptyArray()
+        }
+        val firstCert = certs.firstOrNull() ?: return null
+        val digest = MessageDigest.getInstance("SHA-1").digest(firstCert.toByteArray())
+        digest.joinToString(":") { "%02X".format(it) }
+    } catch (_: Throwable) {
+        null
     }
-    return null
 }
 
 fun initFirebase(context: Context) {
@@ -2371,64 +2396,64 @@ fun FinanceApp(
     var showDrawer by remember { mutableStateOf(false) }
 
     // ------------------------------------------------------------------------
-    // CALCULATIONS
+    // CALCULATIONS (memoized to avoid main-thread recomputation on every frame)
     // ------------------------------------------------------------------------
-    // Filter transactions to get the current month's totals
-    val calNow = Calendar.getInstance()
-    val thisMonth = calNow.get(Calendar.MONTH)
-    val thisYear = calNow.get(Calendar.YEAR)
+    val calNow = remember { Calendar.getInstance() }
+    val thisMonth = remember(calNow) { calNow.get(Calendar.MONTH) }
+    val thisYear = remember(calNow) { calNow.get(Calendar.YEAR) }
+    val thisDayOfYear = remember(calNow) { calNow.get(Calendar.DAY_OF_YEAR) }
 
-    var currentMonthTotalIncome = 0.0
-    var currentMonthTotalExpense = 0.0
+    val summaryMetrics = remember(transactionsState, profile) {
+        val calTx = Calendar.getInstance()
 
-    var todayTotalIncome = 0.0
-    var todayTotalExpense = 0.0
+        var monthInc = 0.0
+        var monthExp = 0.0
+        var todayInc = 0.0
+        var todayExp = 0.0
+        var allInc = 0.0
+        var allExp = 0.0
 
-    var allTimeTotalIncome = 0.0
-    var allTimeTotalExpense = 0.0
+        val generalTxs = expandTransactions(transactionsState)
+        generalTxs.forEach { tx ->
+            calTx.timeInMillis = tx.dateTime
+            val isThisMonth = calTx.get(Calendar.YEAR) == thisYear && calTx.get(Calendar.MONTH) == thisMonth
+            val isToday = isThisMonth && calTx.get(Calendar.DAY_OF_YEAR) == thisDayOfYear
 
-    val generalTransactions = expandTransactions(transactionsState)
-
-    generalTransactions.forEach { tx ->
-        val calTx = Calendar.getInstance().apply { timeInMillis = tx.dateTime }
-        val isThisMonth = calTx.get(Calendar.YEAR) == thisYear && calTx.get(Calendar.MONTH) == thisMonth
-        val isToday = isThisMonth && calTx.get(Calendar.DAY_OF_YEAR) == calNow.get(Calendar.DAY_OF_YEAR)
-
-        if (tx.type == "INCOME") {
-            allTimeTotalIncome += tx.amount
-            if (isThisMonth) {
-                currentMonthTotalIncome += tx.amount
-            }
-            if (isToday) {
-                todayTotalIncome += tx.amount
-            }
-        } else {
-            allTimeTotalExpense += tx.amount
-            if (isThisMonth) {
-                currentMonthTotalExpense += tx.amount
-            }
-            if (isToday) {
-                todayTotalExpense += tx.amount
+            if (tx.type == "INCOME") {
+                allInc += tx.amount
+                if (isThisMonth) monthInc += tx.amount
+                if (isToday) todayInc += tx.amount
+            } else {
+                allExp += tx.amount
+                if (isThisMonth) monthExp += tx.amount
+                if (isToday) todayExp += tx.amount
             }
         }
+
+        val finalBudget = if (profile.isSalaryIncluded) monthInc + profile.monthlySalary else monthInc
+        val balance = profile.openingBalance +
+                (if (profile.isSalaryIncluded) profile.monthlySalary else 0.0) +
+                allInc - allExp
+        val ratio = if (finalBudget > 0.0) {
+            (monthExp / finalBudget).coerceIn(0.0, 1.0)
+        } else {
+            if (monthExp > 0.0) 1.0 else 0.0
+        }
+        listOf(
+            monthInc, monthExp, todayInc, todayExp,
+            allInc, allExp, finalBudget, balance, ratio
+        )
     }
 
-    // Include monthly salary if toggled
-    val finalIncomeBudget = if (profile.isSalaryIncluded) {
-        currentMonthTotalIncome + profile.monthlySalary
-    } else {
-        currentMonthTotalIncome
-    }
-
-    val currentBalance = profile.openingBalance +
-            (if (profile.isSalaryIncluded) profile.monthlySalary else 0.0) +
-            allTimeTotalIncome - allTimeTotalExpense
-
-    val expenseRatio = if (finalIncomeBudget > 0.0) {
-        (currentMonthTotalExpense / finalIncomeBudget).coerceIn(0.0, 1.0)
-    } else {
-        if (currentMonthTotalExpense > 0.0) 1.0 else 0.0
-    }
+    val currentMonthTotalIncome = summaryMetrics[0]
+    val currentMonthTotalExpense = summaryMetrics[1]
+    val todayTotalIncome = summaryMetrics[2]
+    val todayTotalExpense = summaryMetrics[3]
+    val allTimeTotalIncome = summaryMetrics[4]
+    val allTimeTotalExpense = summaryMetrics[5]
+    val finalIncomeBudget = summaryMetrics[6]
+    val currentBalance = summaryMetrics[7]
+    val expenseRatio = summaryMetrics[8]
 
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -3288,8 +3313,25 @@ fun AppHeader(
                 if (switchBackup != null) {
                     viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
                 }
-                android.util.Log.e("Auth", "Google Sign-In failed", e)
-                Toast.makeText(context, "Sign-in failed: ${e.localizedMessage ?: e.message}", Toast.LENGTH_LONG).show()
+                val errMsg = e.localizedMessage ?: e.message ?: "Unknown sign-in error"
+                val isConfigMismatch = errMsg.contains("28444") ||
+                    errMsg.contains("Developer console", ignoreCase = true)
+                if (isConfigMismatch) {
+                    val runningSha1 = getAppSigningSha1(context) ?: "unknown"
+                    android.util.Log.e(
+                        "Auth",
+                        "Google Sign-In failed (Developer Console / SHA-1 mismatch). Running APK SHA-1=$runningSha1",
+                        e
+                    )
+                    Toast.makeText(
+                        context,
+                        "Google Sign-In failed (28444): এই বিল্ডের SHA-1 ($runningSha1) Firebase OAuth-এ নেই। Release APK ব্যবহার করুন বা Debug SHA-1 যোগ করুন।",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    android.util.Log.e("Auth", "Google Sign-In failed", e)
+                    Toast.makeText(context, "Sign-in failed: $errMsg", Toast.LENGTH_LONG).show()
+                }
             } finally {
                 viewModel.isAccountSwitchInProgress = false
                 isSigningIn = false
