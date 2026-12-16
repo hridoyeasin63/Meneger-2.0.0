@@ -99,8 +99,10 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.example.data.repository.FirestoreSyncRepository
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import coil.compose.rememberAsyncImagePainter
 import android.content.pm.PackageManager
+import java.io.File
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.*
@@ -255,6 +257,14 @@ abstract class FinanceDatabase : RoomDatabase() {
 // ============================================================================
 // VIEWMODEL FOR STATE MANAGEMENT
 // ============================================================================
+
+data class SavedAccountInfo(
+    val uid: String,
+    val email: String,
+    val displayName: String,
+    val photoUrl: String? = null,
+    val lastUsedAt: Long = 0L
+)
 
 class FinanceViewModel(
     val dao: FinanceDao,
@@ -540,6 +550,7 @@ class FinanceViewModel(
     var currentUserState by mutableStateOf<FirebaseUser?>(
         try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
     )
+    var savedAccounts by mutableStateOf<List<SavedAccountInfo>>(emptyList())
     var isSyncingFromCloud by mutableStateOf(false)
     var isConnectingToCloud by mutableStateOf(false)
     var isPushingToCloud by mutableStateOf(false)
@@ -552,6 +563,7 @@ class FinanceViewModel(
 
     private val syncMutex = Mutex()
     @Volatile private var isRestoringOrSyncing = false
+    @Volatile var isAccountSwitchInProgress = false
     @Volatile private var syncedCloudUid: String? = null
     @Volatile private var syncInProgressUid: String? = null
     @Volatile private var lastObservedAuthUid: String? = null
@@ -561,6 +573,105 @@ class FinanceViewModel(
 
     private val syncPrefs by lazy {
         appContext?.getSharedPreferences("cloud_sync_state", Context.MODE_PRIVATE)
+    }
+
+    private val savedAccountsPrefs by lazy {
+        appContext?.getSharedPreferences("saved_accounts_prefs", Context.MODE_PRIVATE)
+    }
+
+    private fun loadSavedAccounts(): List<SavedAccountInfo> {
+        val raw = savedAccountsPrefs?.getString("accounts_json", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val uid = obj.optString("uid", "").trim()
+                    if (uid.isNotEmpty()) {
+                        add(
+                            SavedAccountInfo(
+                                uid = uid,
+                                email = obj.optString("email", ""),
+                                displayName = obj.optString("displayName", ""),
+                                photoUrl = obj.optString("photoUrl", "").takeIf { it.isNotBlank() },
+                                lastUsedAt = obj.optLong("lastUsedAt", 0L)
+                            )
+                        )
+                    }
+                }
+            }.sortedByDescending { it.lastUsedAt }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun persistSavedAccounts(list: List<SavedAccountInfo>) {
+        val arr = JSONArray()
+        list.forEach { acc ->
+            arr.put(
+                JSONObject().apply {
+                    put("uid", acc.uid)
+                    put("email", acc.email)
+                    put("displayName", acc.displayName)
+                    put("photoUrl", acc.photoUrl ?: "")
+                    put("lastUsedAt", acc.lastUsedAt)
+                }
+            )
+        }
+        savedAccountsPrefs?.edit()?.putString("accounts_json", arr.toString())?.apply()
+    }
+
+    fun upsertSavedAccount(user: FirebaseUser) {
+        val updated = SavedAccountInfo(
+            uid = user.uid,
+            email = user.email.orEmpty(),
+            displayName = user.displayName.orEmpty().ifBlank { user.email ?: "Google User" },
+            photoUrl = user.photoUrl?.toString(),
+            lastUsedAt = System.currentTimeMillis()
+        )
+        val nextList = (savedAccounts.filterNot { it.uid == user.uid } + updated)
+            .sortedByDescending { it.lastUsedAt }
+        savedAccounts = nextList
+        persistSavedAccounts(nextList)
+    }
+
+    fun removeSavedAccount(uid: String) {
+        if (currentUserState?.uid == uid) return
+        val nextList = savedAccounts.filterNot { it.uid == uid }
+        savedAccounts = nextList
+        persistSavedAccounts(nextList)
+        deleteOfflineSnapshot(uid)
+        setPendingPush(uid, false)
+        setLastSyncedHash(uid, "")
+        setPendingSignInRestore(uid, false)
+    }
+
+    private fun offlineSnapshotFile(uid: String): File? {
+        val dir = appContext?.filesDir ?: return null
+        return File(dir, "offline_snapshot_${uid.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.json")
+    }
+
+    private fun saveOfflineSnapshot(uid: String, json: String) {
+        try {
+            if (json.isNotEmpty()) {
+                offlineSnapshotFile(uid)?.writeText(json, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun readOfflineSnapshot(uid: String): String? {
+        return try {
+            val f = offlineSnapshotFile(uid)
+            if (f != null && f.exists()) f.readText(Charsets.UTF_8) else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun deleteOfflineSnapshot(uid: String) {
+        try {
+            offlineSnapshotFile(uid)?.delete()
+        } catch (_: Throwable) {}
     }
 
     private fun sha256Hex(input: String): String {
@@ -629,8 +740,12 @@ class FinanceViewModel(
     }
 
     init {
+        savedAccounts = loadSavedAccounts()
         val startupUser = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
         lastObservedAuthUid = startupUser?.uid
+        if (startupUser != null) {
+            upsertSavedAccount(startupUser)
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -716,8 +831,12 @@ class FinanceViewModel(
             com.example.MenegerApplication.getFirebaseAuthSafe()?.addAuthStateListener { auth ->
                 try {
                     val user = auth.currentUser
+                    if (isAccountSwitchInProgress) {
+                        return@addAuthStateListener
+                    }
                     currentUserState = user
                     if (user != null) {
+                        upsertSavedAccount(user)
                         if (user.uid != lastObservedAuthUid) {
                             lastObservedAuthUid = user.uid
                             onUserAuthenticated(user.uid)
@@ -1183,6 +1302,142 @@ class FinanceViewModel(
         }
     }
 
+    private suspend fun clearLocalDatabaseAndPrefs() {
+        dao.clearTransactions()
+        dao.clearPersons()
+        dao.clearNotices()
+        dao.clearProfile()
+        dao.clearAllTrash()
+        marketItemDao.clearAllItems()
+        categoryDao?.deleteAllCategories()
+        expenseDao?.deleteAllExpenses()
+        userPreferencesRepository?.clearAllPreferences()
+        dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
+        withContext(Dispatchers.Main) {
+            openingBalanceInput = ""
+            monthlySalaryInput = ""
+            selectedAccountPersonId = null
+        }
+    }
+
+    suspend fun prepareForAccountSwitch(prevUser: FirebaseUser): Pair<String, String> {
+        debouncedPushJob?.cancel()
+        return withContext(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                syncMutex.withLock {
+                    isRestoringOrSyncing = true
+                    withContext(Dispatchers.Main) {
+                        isConnectingToCloud = true
+                        cloudSyncStatusMessage = "অ্যাকাউন্ট পরিবর্তন হচ্ছে..."
+                    }
+                    val prevUid = prevUser.uid
+                    val prevJson = generateBackupJsonFromDb(pretty = false)
+                    if (prevJson.isNotEmpty()) {
+                        val prevHash = sha256Hex(prevJson)
+                        val needsPush = isPendingPush(prevUid) || prevHash != getLastSyncedHash(prevUid)
+                        if (needsPush) {
+                            val pushRes = withTimeoutOrNull(4500L) {
+                                firestoreSyncRepository?.pushUserData(prevJson)
+                            }
+                            if (pushRes?.isSuccess == true) {
+                                setLastSyncedHash(prevUid, prevHash)
+                                setPendingPush(prevUid, false)
+                                deleteOfflineSnapshot(prevUid)
+                            } else {
+                                saveOfflineSnapshot(prevUid, prevJson)
+                                setPendingPush(prevUid, true)
+                            }
+                        }
+                    }
+                    clearLocalDatabaseAndPrefs()
+                    lastObservedAuthUid = null
+                    syncedCloudUid = null
+                    syncInProgressUid = null
+                    prevUid to prevJson
+                }
+            }
+        }
+    }
+
+    suspend fun rollbackAccountSwitch(prevUid: String, prevJson: String) {
+        withContext(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                syncMutex.withLock {
+                    try {
+                        if (prevJson.isNotEmpty()) {
+                            restoreFromJsonString(prevJson)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        lastObservedAuthUid = prevUid
+                        syncedCloudUid = prevUid
+                        isRestoringOrSyncing = false
+                        isAccountSwitchInProgress = false
+                        withContext(Dispatchers.Main) {
+                            isConnectingToCloud = false
+                            isSyncingFromCloud = false
+                            currentUserState = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (_: Throwable) { null }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun completeAccountSwitch(newUser: FirebaseUser, switchBackup: Pair<String, String>?) {
+        withContext(Dispatchers.IO) {
+            withContext(NonCancellable) {
+                syncMutex.withLock {
+                    upsertSavedAccount(newUser)
+                    if (switchBackup != null && switchBackup.first == newUser.uid) {
+                        if (switchBackup.second.isNotEmpty()) {
+                            restoreFromJsonString(switchBackup.second)
+                        }
+                        lastObservedAuthUid = newUser.uid
+                        syncedCloudUid = newUser.uid
+                        isRestoringOrSyncing = false
+                        isAccountSwitchInProgress = false
+                        withContext(Dispatchers.Main) {
+                            currentUserState = newUser
+                            isConnectingToCloud = false
+                            isSyncingFromCloud = false
+                        }
+                        syncFromCloud(newUser.uid, isManualRestore = false, fromSignIn = false)
+                        return@withContext
+                    }
+
+                    val offlineSnap = readOfflineSnapshot(newUser.uid)
+                    if (!offlineSnap.isNullOrBlank() && isPendingPush(newUser.uid)) {
+                        val restored = restoreFromJsonString(offlineSnap)
+                        if (restored) {
+                            deleteOfflineSnapshot(newUser.uid)
+                        }
+                        lastObservedAuthUid = newUser.uid
+                        syncedCloudUid = newUser.uid
+                        isRestoringOrSyncing = false
+                        isAccountSwitchInProgress = false
+                        withContext(Dispatchers.Main) {
+                            currentUserState = newUser
+                            isConnectingToCloud = false
+                            isSyncingFromCloud = false
+                            isCloudSyncError = false
+                            cloudSyncStatusMessage = "অফলাইন ব্যাকআপ রিস্টোর হয়েছে"
+                        }
+                        pushDataToCloud()
+                        return@withContext
+                    }
+
+                    isRestoringOrSyncing = false
+                    isAccountSwitchInProgress = false
+                    withContext(Dispatchers.Main) {
+                        currentUserState = newUser
+                    }
+                    onUserAuthenticated(newUser.uid)
+                }
+            }
+        }
+    }
+
     fun logoutAndClearLocal(onComplete: () -> Unit = {}) {
         debouncedPushJob?.cancel()
         val prevUid = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser?.uid } catch (_: Throwable) { null }
@@ -1194,20 +1449,27 @@ class FinanceViewModel(
                 }
                 try {
                     if (prevUid != null) {
-                        setPendingPush(prevUid, false)
-                        setLastSyncedHash(prevUid, "")
+                        val localJson = generateBackupJsonFromDb(pretty = false)
+                        if (localJson.isNotEmpty()) {
+                            val localHash = sha256Hex(localJson)
+                            val needsPush = isPendingPush(prevUid) || localHash != getLastSyncedHash(prevUid)
+                            if (needsPush) {
+                                val pushRes = withTimeoutOrNull(3500L) {
+                                    firestoreSyncRepository?.pushUserData(localJson)
+                                }
+                                if (pushRes?.isSuccess == true) {
+                                    setLastSyncedHash(prevUid, localHash)
+                                    setPendingPush(prevUid, false)
+                                    deleteOfflineSnapshot(prevUid)
+                                } else {
+                                    saveOfflineSnapshot(prevUid, localJson)
+                                    setPendingPush(prevUid, true)
+                                }
+                            }
+                        }
                         setPendingSignInRestore(prevUid, false)
                     }
-                    dao.clearTransactions()
-                    dao.clearPersons()
-                    dao.clearNotices()
-                    dao.clearProfile()
-                    dao.clearAllTrash()
-                    marketItemDao.clearAllItems()
-                    categoryDao?.deleteAllCategories()
-                    expenseDao?.deleteAllExpenses()
-                    userPreferencesRepository?.clearAllPreferences()
-                    dao.insertProfile(ProfileEntity(1, 0.0, 0.0, false))
+                    clearLocalDatabaseAndPrefs()
                 } catch (e: Exception) {
                     e.printStackTrace()
                 } finally {
@@ -2934,6 +3196,7 @@ fun AppHeader(
     var isSigningIn by remember { mutableStateOf(false) }
 
     fun launchGoogleSignIn() {
+        if (isSigningIn) return
         val cm = credentialManager
         if (cm == null) {
             Toast.makeText(context, "Credential Manager is unavailable on this device", Toast.LENGTH_SHORT).show()
@@ -2950,16 +3213,25 @@ fun AppHeader(
         val request = GetCredentialRequest.Builder().addCredentialOption(signInOption).build()
 
         coroutineScope.launch {
+            var switchBackup: Pair<String, String>? = null
             try {
                 val activity = context.findActivity()
                 if (activity == null) {
                     Toast.makeText(context, "Activity context is unavailable", Toast.LENGTH_SHORT).show()
                     return@launch
                 }
+                if (viewModel.currentUserState != null) {
+                    try {
+                        cm.clearCredentialState(ClearCredentialStateRequest())
+                    } catch (_: Throwable) {
+                    }
+                }
                 val result = cm.getCredential(activity, request)
                 val credential = result.credential
                 if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                    val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                    val googleCred = GoogleIdTokenCredential.createFrom(credential.data)
+                    val selectedEmail = googleCred.id
+                    val googleIdToken = googleCred.idToken
                     val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
                     com.example.MenegerApplication.initFirebase(context)
                     val auth = com.example.MenegerApplication.getFirebaseAuthSafe(context)
@@ -2968,13 +3240,39 @@ fun AppHeader(
                         Toast.makeText(context, "Firebase initialization failed. Please check network/config.", Toast.LENGTH_LONG).show()
                         return@launch
                     }
+
+                    val prevUser = try { auth.currentUser } catch (_: Throwable) { null }
+                    if (prevUser != null && !prevUser.email.isNullOrBlank() && prevUser.email.equals(selectedEmail, ignoreCase = true)) {
+                        viewModel.upsertSavedAccount(prevUser)
+                        Toast.makeText(context, "Already signed in as ${prevUser.displayName ?: prevUser.email}", Toast.LENGTH_SHORT).show()
+                        showAuthDialog = false
+                        return@launch
+                    }
+
+                    viewModel.isAccountSwitchInProgress = true
+                    if (prevUser != null) {
+                        switchBackup = viewModel.prepareForAccountSwitch(prevUser)
+                    }
+
                     auth.signInWithCredential(authCredential).await()
                     val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
-                    viewModel.currentUserState = signedInUser
                     if (signedInUser != null) {
-                        viewModel.onUserAuthenticated(signedInUser.uid)
+                        val isSwitch = prevUser != null && prevUser.uid != signedInUser.uid
+                        viewModel.completeAccountSwitch(signedInUser, switchBackup)
+                        switchBackup = null
+                        val toastMsg = if (isSwitch) {
+                            "Switched to ${signedInUser.displayName ?: signedInUser.email ?: "account"}! 🎉"
+                        } else {
+                            "Signed in successfully! 🎉"
+                        }
+                        Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+                    } else {
+                        if (switchBackup != null) {
+                            viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
+                            switchBackup = null
+                        }
+                        Toast.makeText(context, "Sign-in did not return a user session.", Toast.LENGTH_SHORT).show()
                     }
-                    Toast.makeText(context, "Signed in successfully! 🎉", Toast.LENGTH_SHORT).show()
                     showAuthDialog = false
                 } else {
                     Toast.makeText(context, "Unexpected credential type", Toast.LENGTH_SHORT).show()
@@ -2982,11 +3280,18 @@ fun AppHeader(
             } catch (e: GetCredentialCancellationException) {
                 android.util.Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
             } catch (e: CancellationException) {
+                if (switchBackup != null) {
+                    viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
+                }
                 throw e
             } catch (e: Throwable) {
+                if (switchBackup != null) {
+                    viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
+                }
                 android.util.Log.e("Auth", "Google Sign-In failed", e)
                 Toast.makeText(context, "Sign-in failed: ${e.localizedMessage ?: e.message}", Toast.LENGTH_LONG).show()
             } finally {
+                viewModel.isAccountSwitchInProgress = false
                 isSigningIn = false
             }
         }
@@ -2998,6 +3303,7 @@ fun AppHeader(
             val user = try { auth.currentUser } catch (e: Throwable) { null }
             if (user != null) {
                 viewModel.currentUserState = user
+                viewModel.upsertSavedAccount(user)
             } else {
                 val cm = credentialManager ?: return@LaunchedEffect
                 val activity = context.findActivity() ?: return@LaunchedEffect
@@ -3018,6 +3324,7 @@ fun AppHeader(
                         val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
                         viewModel.currentUserState = signedInUser
                         if (signedInUser != null) {
+                            viewModel.upsertSavedAccount(signedInUser)
                             viewModel.onUserAuthenticated(signedInUser.uid)
                         }
                     }
@@ -3478,19 +3785,216 @@ fun AppHeader(
                                                             overflow = TextOverflow.Ellipsis
                                                         )
                                                     }
+                                                }
+                                            }
+                                        }
+                                    }
 
-                                                    if (currentUser == null) {
-                                                        Text(
-                                                            text = "Sign In →",
-                                                            fontSize = 11.5.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = PrimaryBlue,
-                                                            modifier = Modifier.clickable {
-                                                                closeDrawer()
-                                                                launchGoogleSignIn()
-                                                            }
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    // ACCOUNTS & MULTI-ACCOUNT SWITCHER SECTION
+                                    Text(
+                                        text = "Accounts",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF475569),
+                                        letterSpacing = 0.5.sp,
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                                    )
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color.White,
+                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(4.dp)
+                                        ) {
+                                            viewModel.savedAccounts.forEach { account ->
+                                                val isActiveAccount = currentUser?.uid == account.uid
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .defaultMinSize(minHeight = 52.dp)
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .clickable(enabled = !isSigningIn && !isActiveAccount) {
+                                                            launchGoogleSignIn()
+                                                        }
+                                                        .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                                                        .testTag("saved_account_row_${account.uid}"),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    if (!account.photoUrl.isNullOrBlank()) {
+                                                        Image(
+                                                            painter = rememberAsyncImagePainter(account.photoUrl),
+                                                            contentDescription = "Account Avatar",
+                                                            modifier = Modifier
+                                                                .size(36.dp)
+                                                                .clip(CircleShape)
+                                                                .border(
+                                                                    1.5.dp,
+                                                                    if (isActiveAccount) IncomeGreen else SoftFabBorder,
+                                                                    CircleShape
+                                                                )
                                                         )
+                                                    } else {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(36.dp)
+                                                                .clip(CircleShape)
+                                                                .background(if (isActiveAccount) PrimaryBlue else SoftFabContainer)
+                                                                .border(
+                                                                    1.dp,
+                                                                    if (isActiveAccount) PrimaryBlue else SoftFabBorder,
+                                                                    CircleShape
+                                                                ),
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            val accInitial = account.displayName.firstOrNull()?.uppercase()
+                                                                ?: account.email.firstOrNull()?.uppercase() ?: "G"
+                                                            Text(
+                                                                text = accInitial,
+                                                                color = if (isActiveAccount) Color.White else PrimaryBlue,
+                                                                fontWeight = FontWeight.Bold,
+                                                                fontSize = 14.sp
+                                                            )
+                                                        }
                                                     }
+
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = account.displayName.ifBlank { "Google Account" },
+                                                            fontSize = 13.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = Color(0xFF0F172A),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        if (account.email.isNotBlank()) {
+                                                            Text(
+                                                                text = account.email,
+                                                                fontSize = 11.sp,
+                                                                color = Color(0xFF64748B),
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
+
+                                                    if (isActiveAccount) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .padding(end = 6.dp)
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .background(IncomeSoftBg)
+                                                                .border(1.dp, IncomeGreen.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "Active",
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = IncomeGreen
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(10.dp))
+                                                                .background(SoftFabContainer)
+                                                                .border(1.dp, SoftFabBorder, RoundedCornerShape(10.dp))
+                                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "Switch",
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = PrimaryBlue
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = { viewModel.removeSavedAccount(account.uid) },
+                                                            modifier = Modifier.testTag("remove_saved_account_${account.uid}")
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.Close,
+                                                                contentDescription = "Remove saved account",
+                                                                tint = MutedTextLight,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                HorizontalDivider(
+                                                    color = Color(0xFFF1F5F9),
+                                                    thickness = 1.dp,
+                                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                                )
+                                            }
+
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .defaultMinSize(minHeight = 52.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable(enabled = !isSigningIn) {
+                                                        launchGoogleSignIn()
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                                                    .testTag("drawer_add_switch_account_button"),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(36.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(Color(0xFFEFF6FF)),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (currentUser != null) Icons.Default.SwitchAccount else Icons.Default.PersonAdd,
+                                                        contentDescription = null,
+                                                        tint = PrimaryBlue,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = if (currentUser != null) "Add or Switch Account" else "Sign in with Google",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF0F172A)
+                                                    )
+                                                    Text(
+                                                        text = when {
+                                                            isSigningIn -> "Connecting to Google..."
+                                                            currentUser != null -> "Login or switch to another Google account"
+                                                            else -> "Add Google account for cloud sync"
+                                                        },
+                                                        fontSize = 11.sp,
+                                                        color = Color(0xFF64748B),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                if (isSigningIn) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        color = PrimaryBlue,
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Default.ChevronRight,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF94A3B8),
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
                                                 }
                                             }
                                         }
