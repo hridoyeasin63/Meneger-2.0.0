@@ -1,0 +1,116 @@
+{
+  "project_info": {
+    "project_number": "130566504336",
+    "project_id": "master-63",
+    "storage_bucket": "master-63.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:130566504336:android:ed9c3d833d6426ae587d15",
+        "android_client_info": {
+          "package_name": "com.aistudio.meneger2.hridoy"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "130566504336-8aqm23qvqevqkgnp0rsebeqo9frr0cnd.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.meneger2.hridoy",
+            "certificate_hash": "c446345b27b90440ab09b2660980c22002bac6fd"
+          }
+        },
+        {
+          "client_id": "130566504336-0atgbvgvnc4o1og1tanifnl8ot2a1od5.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBrj7GIIcSWZE0LTaT_qKXGinU1LECaiHc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "130566504336-0atgbvgvnc4o1og1tanifnl8ot2a1od5.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:130566504336:android:fc5204c48ff28b03587d15",
+        "android_client_info": {
+          "package_name": "com.aistudio.overtime.hridoy"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "130566504336-aoljf5gve9tepavrovh4f0p5gok4bgrk.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.overtime.hridoy",
+            "certificate_hash": "78330933c2819d0e2076616f0fc555bbd9994d5e"
+          }
+        },
+        {
+          "client_id": "130566504336-c6lnkvghu0m6bk8li44vfg6bbn0khpkb.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.overtime.hridoy",
+            "certificate_hash": "0395f335c4018399903c627396d0999e9be0ea96"
+          }
+        },
+        {
+          "client_id": "130566504336-gdhkv84qh6aa72in9maa8smcmrqhrh30.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.overtime.hridoy",
+            "certificate_hash": "0826941ed81d13a2bd64a7b8f147ebfeab9b1495"
+          }
+        },
+        {
+          "client_id": "130566504336-hddbdbfuft1kcba7uq0bdt70fpn9k5qk.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.overtime.hridoy",
+            "certificate_hash": "451841c15537438e43bd4dc0c62061a859d45a9a"
+          }
+        },
+        {
+          "client_id": "130566504336-oha9f967629um4slon9j0aki9gf75qp4.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.overtime.hridoy",
+            "certificate_hash": "10d7d3ca8544db9bf17c0cec31e662391abaab90"
+          }
+        },
+        {
+          "client_id": "130566504336-0atgbvgvnc4o1og1tanifnl8ot2a1od5.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBrj7GIIcSWZE0LTaT_qKXGinU1LECaiHc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "130566504336-0atgbvgvnc4o1og1tanifnl8ot2a1od5.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
