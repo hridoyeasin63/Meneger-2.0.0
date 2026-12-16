@@ -106,11 +106,15 @@ class MenegerApplication : Application() {
                 }
 
                 if (app != null) {
-                    if (!dbId.isNullOrBlank() && dbId != "(default)") {
-                        FirebaseFirestore.getInstance(app, dbId)
+                    if (app.options.projectId == "gen-lang-client-0127832249") {
+                        if (!dbId.isNullOrBlank() && dbId != "(default)") {
+                            FirebaseFirestore.getInstance(app, dbId)
+                        } else {
+                            Log.w(TAG, "firestore_database_id resource missing; cannot connect to named database.")
+                            null
+                        }
                     } else {
-                        Log.w(TAG, "firestore_database_id resource missing; cannot connect to named database.")
-                        null
+                        FirebaseFirestore.getInstance(app)
                     }
                 } else {
                     null

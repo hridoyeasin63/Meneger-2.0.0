@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -1225,6 +1226,7 @@ class FinanceViewModel(
                         isCloudSyncError = false
                         openingBalanceInput = ""
                         monthlySalaryInput = ""
+                        selectedAccountPersonId = null
                         currentUserState = null
                         onComplete()
                     }
@@ -1235,6 +1237,7 @@ class FinanceViewModel(
 
     // Active Navigation Tab: "ACCOUNT", "TRACKER", "NOTICE"
     var currentTab by mutableStateOf("TRACKER")
+    var selectedAccountPersonId by mutableStateOf<Int?>(null)
 
     // Account inputs (Legacy, kept to avoid compile errors, but visual account screen is removed)
     var openingBalanceInput by mutableStateOf("")
@@ -1667,6 +1670,9 @@ class FinanceViewModel(
             lastDeletedPersonTransactions = allTxs.filter { it.personName.trim().equals(person.name.trim(), ignoreCase = true) }
             
             deletePersonToTrash(person)
+            if (selectedAccountPersonId == person.id) {
+                selectedAccountPersonId = null
+            }
 
             onShowSnackbar("${person.name} ট্র্যাশ বিনে সরানো হয়েছে!") {
                 viewModelScope.launch {
@@ -1753,6 +1759,23 @@ class FinanceViewModel(
     fun deletePerson(person: PersonEntity) {
         viewModelScope.launch {
             dao.deletePerson(person)
+            if (selectedAccountPersonId == person.id) {
+                selectedAccountPersonId = null
+            }
+            pushDataToCloud()
+        }
+    }
+
+    fun savePersonalTransaction(tx: TransactionEntity) {
+        viewModelScope.launch {
+            dao.insertTransaction(tx)
+            pushDataToCloud()
+        }
+    }
+
+    fun updatePersonalTransaction(tx: TransactionEntity) {
+        viewModelScope.launch {
+            dao.updateTransaction(tx)
             pushDataToCloud()
         }
     }
@@ -2260,15 +2283,42 @@ fun FinanceApp(
 
 
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        bottomBar = {
-            BottomNavigationBar(
-                activeTab = viewModel.currentTab,
-                onTabSelected = { viewModel.currentTab = it }
-            )
-        },
+    val personsState by viewModel.persons.collectAsStateWithLifecycle()
+    val selectedAccountPerson = remember(viewModel.currentTab, viewModel.selectedAccountPersonId, personsState) {
+        if (viewModel.currentTab == "ACCOUNT" && viewModel.selectedAccountPersonId != null) {
+            personsState.find { it.id == viewModel.selectedAccountPersonId }
+        } else {
+            null
+        }
+    }
+
+    LaunchedEffect(viewModel.currentTab) {
+        if (viewModel.currentTab != "ACCOUNT") {
+            viewModel.selectedAccountPersonId = null
+        }
+    }
+
+    if (selectedAccountPerson != null) {
+        com.example.ui.screens.PersonAccountDetailScreen(
+            person = selectedAccountPerson,
+            viewModel = viewModel,
+            transactions = transactionsState,
+            onBack = { viewModel.selectedAccountPersonId = null },
+            showSnackbarWithUndo = showSnackbarWithUndo
+        )
+    } else {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                BottomNavigationBar(
+                    activeTab = viewModel.currentTab,
+                    onTabSelected = {
+                        viewModel.selectedAccountPersonId = null
+                        viewModel.currentTab = it
+                    }
+                )
+            },
         floatingActionButtonPosition = if (viewModel.currentTab == "BAZAR" && marketViewModel.isSelectionMode && marketViewModel.selectedItemIds.isNotEmpty()) {
             androidx.compose.material3.FabPosition.Center
         } else {
@@ -2660,6 +2710,7 @@ fun FinanceApp(
                 )
             }
         }
+    }
     }
 }
 
@@ -3794,15 +3845,9 @@ fun DuesLedgerSessionView(
     showSnackbarWithUndo: (String, () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
-    var expandedPersonId by remember { mutableStateOf<Int?>(null) }
 
     var showEditPersonDialog by remember { mutableStateOf(false) }
     var personToEdit by remember { mutableStateOf<PersonEntity?>(null) }
-    var editPersonNameInput by remember { mutableStateOf("") }
-
-    var showAddTxDialogForPerson by remember { mutableStateOf<PersonEntity?>(null) }
-    var showAddRepaymentDialogForTx by remember { mutableStateOf<TransactionEntity?>(null) }
-    var showEditTransactionAndRepaymentsDialog by remember { mutableStateOf<TransactionEntity?>(null) }
 
     data class PersonDuesModel(
         val person: PersonEntity,
@@ -3818,8 +3863,14 @@ fun DuesLedgerSessionView(
 
     val personDuesList = persons.map { person ->
         val personTx = transactions.filter { it.isPersonal && it.personName.trim().lowercase() == person.name.trim().lowercase() }
-        val incomeFromPerson = personTx.filter { it.type == "INCOME" }.sumOf { maxOf(0.0, it.amount - it.paidAmount) }
-        val expenseToPerson = personTx.filter { it.type == "EXPENSE" }.sumOf { maxOf(0.0, it.amount - it.paidAmount) }
+        val incomeFromPerson = personTx.filter { it.type == "INCOME" }.sumOf {
+            val paid = maxOf(it.paidAmount, parseRepayments(it.repaymentsCsv).sumOf { r -> r.amount })
+            maxOf(0.0, it.amount - paid)
+        }
+        val expenseToPerson = personTx.filter { it.type == "EXPENSE" }.sumOf {
+            val paid = maxOf(it.paidAmount, parseRepayments(it.repaymentsCsv).sumOf { r -> r.amount })
+            maxOf(0.0, it.amount - paid)
+        }
         val netBalance = expenseToPerson - incomeFromPerson
 
         totalReceivable += expenseToPerson
@@ -4005,310 +4056,120 @@ fun DuesLedgerSessionView(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 personDuesList.forEach { model ->
                     val person = model.person
-                    val totalGiven = model.totalGiven
-                    val totalTaken = model.totalTaken
                     val netBalance = model.netBalance
                     val txCount = model.txCount
 
                     Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("person_card_${person.id}"),
+                        shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = SurfaceLight),
                         border = BorderStroke(
                             width = 1.dp,
                             color = if (netBalance > 0) Color(0xFF2E7D32).copy(alpha = 0.28f) else if (netBalance < 0) Color(0xFFC62828).copy(alpha = 0.28f) else CardBorderSky
                         )
                     ) {
-                        Column {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = {
-                                            expandedPersonId = if (expandedPersonId == person.id) null else person.id
-                                        },
-                                        onLongClick = {
-                                            viewModel.confirmDelete(
-                                                title = "Delete Person Confirmation",
-                                                message = "Do you want to delete ${person.name} and all of their transactions?",
-                                                action = {
-                                                    viewModel.deletePersonWithUndo(person, showSnackbarWithUndo)
-                                                }
-                                            )
-                                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = {
+                                        viewModel.selectedAccountPersonId = person.id
+                                    },
+                                    onLongClick = {
+                                        viewModel.confirmDelete(
+                                            title = "Delete Person Confirmation",
+                                            message = "Do you want to delete ${person.name} and all of their transactions?",
+                                            action = {
+                                                viewModel.deletePersonWithUndo(person, showSnackbarWithUndo)
+                                            }
+                                        )
+                                    }
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                val avatarChar = if (person.name.trim().isNotEmpty()) person.name.trim()[0].toString() else "?"
+                                val avatarBgColor = if (netBalance > 0) Color(0xFF2E7D32).copy(alpha = 0.12f) else if (netBalance < 0) Color(0xFFC62828).copy(alpha = 0.12f) else Color(0xFFF1F5F9)
+                                val avatarTextColor = if (netBalance > 0) Color(0xFF2E7D32) else if (netBalance < 0) Color(0xFFC62828) else Color(0xFF0F172A)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(CircleShape)
+                                        .background(avatarBgColor)
+                                ) {
+                                    Text(
+                                        text = avatarChar,
+                                        color = avatarTextColor,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp
                                     )
-                                    .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    // Avatar circle with first letter
-                                    val avatarChar = if (person.name.trim().isNotEmpty()) person.name.trim()[0].toString() else "?"
-                                    val avatarBgColor = if (netBalance > 0) Color(0xFF2E7D32).copy(alpha = 0.12f) else if (netBalance < 0) Color(0xFFC62828).copy(alpha = 0.12f) else Color(0xFFF1F5F9)
-                                    val avatarTextColor = if (netBalance > 0) Color(0xFF2E7D32) else if (netBalance < 0) Color(0xFFC62828) else Color(0xFF0F172A)
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .background(avatarBgColor)
-                                    ) {
-                                        Text(
-                                            text = avatarChar,
-                                            color = avatarTextColor,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.width(10.dp))
-
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = person.name,
-                                            color = Color(0xFF0F172A),
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        val netText = if (netBalance > 0) {
-                                            "Net: You will receive ৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", netBalance))
-                                        } else if (netBalance < 0) {
-                                            "Net: You owe ৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", -netBalance))
-                                        } else {
-                                            "Net: Balanced"
-                                        }
-                                        val netColor = if (netBalance > 0) Color(0xFF2E7D32) else if (netBalance < 0) Color(0xFFC62828) else Color(0xFF64748B)
-                                        Text(
-                                            text = netText,
-                                            color = netColor,
-                                            fontSize = 10.sp
-                                        )
-                                    }
                                 }
 
-                                // Edit button
-                                if (!person.name.trim().equals("general", ignoreCase = true)) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .clip(CircleShape)
-                                            .background(PrimaryBlue.copy(alpha = 0.08f))
-                                            .clickable {
-                                                personToEdit = person
-                                                editPersonNameInput = person.name
-                                                showEditPersonDialog = true
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text("✏️", fontSize = 10.sp)
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = person.name,
+                                        color = Color(0xFF0F172A),
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    val netText = if (netBalance > 0) {
+                                        "Receivable: " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", netBalance)) + "tk"
+                                    } else if (netBalance < 0) {
+                                        "Payable: " + convertToBengaliNumber(String.format(Locale.US, "%,.0f", -netBalance)) + "tk"
+                                    } else {
+                                        "Balanced"
                                     }
+                                    val netColor = if (netBalance > 0) Color(0xFF2E7D32) else if (netBalance < 0) Color(0xFFC62828) else Color(0xFF64748B)
+                                    Text(
+                                        text = netText,
+                                        color = netColor,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 }
                             }
 
-                            // EXPANDED SECTION WITH INDIVIDUAL TRANSACTION DETAILS
-                            if (expandedPersonId == person.id) {
-                                Divider(color = CardBorderSky, thickness = 1.dp)
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(PrimaryContainerSoft.copy(alpha = 0.5f))
-                                        .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    // "Pressing a person's name shows a button to add a new transaction"
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.Center
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (!person.name.trim().equals("general", ignoreCase = true)) {
+                                    IconButton(
+                                        onClick = {
+                                            personToEdit = person
+                                            showEditPersonDialog = true
+                                        },
+                                        modifier = Modifier.testTag("edit_person_name_${person.id}")
                                     ) {
-                                        Button(
-                                            onClick = { showAddTxDialogForPerson = person },
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = PrimaryBlue,
-                                                contentColor = Color.White
-                                            ),
-                                            border = BorderStroke(1.dp, FabBorderColor),
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                                            modifier = Modifier.height(34.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(PrimaryBlue.copy(alpha = 0.08f)),
+                                            contentAlignment = Alignment.Center
                                         ) {
-                                            Text("➕ Add New Transaction", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-
-                                    // Transaction history list for this person
-                                    val personTx = transactions.filter { it.isPersonal && it.personName.trim().lowercase() == person.name.trim().lowercase() }
-                                        .sortedByDescending { it.dateTime }
-
-                                    Text(
-                                        text = "📜 Transaction History (" + convertToBengaliNumber(personTx.size.toString()) + "):",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF475569)
-                                    )
-
-                                    if (personTx.isEmpty()) {
-                                        Text(
-                                            text = "No previous transactions.",
-                                            fontSize = 10.sp,
-                                            color = Color(0xFF64748B),
-                                            modifier = Modifier.padding(bottom = 4.dp)
-                                        )
-                                    } else {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            personTx.forEach { tx ->
-                                                val dateStr = SimpleDateFormat("dd MMM, hh:mm a", Locale.US).format(Date(tx.dateTime))
-                                                val isInc = tx.type == "INCOME"
-                                                val prefix = if (isInc) "+" else "-"
-                                                val color = if (isInc) Color(0xFF2E7D32) else Color(0xFFC62828)
-                                                
-                                                val repayments = parseRepayments(tx.repaymentsCsv)
-                                                val totalRepaymentsAmount = repayments.sumOf { it.amount }
-                                                val remaining = maxOf(0.0, tx.amount - totalRepaymentsAmount)
-                                                val isFullyPaid = totalRepaymentsAmount >= tx.amount
-
-                                                // Card layout representing one transaction block
-                                                Card(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .combinedClickable(
-                                                            onClick = {
-                                                                // Single click does nothing or triggers details, let's keep it safe
-                                                            },
-                                                            onDoubleClick = {
-                                                                // "লিস্টে ডাবল টেপ একটা পপাপ উইন্ডো তে বিবরন তারিখ ও টাকা ও প্রতেক্টা পরিশোধ তারিখ ও টাকা এডিট করা যাবে"
-                                                                showEditTransactionAndRepaymentsDialog = tx
-                                                            },
-                                                            onLongClick = {
-                                                                // "লং প্রেস ডিলেট, আর ডিলেট বাটন বাদ"
-                                                                viewModel.confirmDelete(
-                                                                    title = "Delete Transaction Confirmation",
-                                                                    message = "Are you sure you want to delete this transaction?",
-                                                                    action = {
-                                                                        viewModel.deleteTransactionWithUndo(tx, showSnackbarWithUndo)
-                                                                    }
-                                                                )
-                                                            }
-                                                        ),
-                                                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    border = BorderStroke(0.5.dp, Color(0xFFE2E8F0))
-                                                ) {
-                                                    Column(modifier = Modifier.padding(8.dp)) {
-                                                        // Line 1: বিবরন তারিখ-সময় টাকা
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Row(
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                                modifier = Modifier.weight(1f)
-                                                            ) {
-                                                                Text(
-                                                                    text = tx.category,
-                                                                    color = Color(0xFF0F172A),
-                                                                    fontSize = 11.sp,
-                                                                    fontWeight = FontWeight.Bold
-                                                                )
-                                                                Text(
-                                                                    text = convertToBengaliNumber(dateStr),
-                                                                    color = Color(0xFF64748B),
-                                                                    fontSize = 8.sp
-                                                                )
-                                                            }
-                                                            Text(
-                                                                text = "$prefix ৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", tx.amount)),
-                                                                color = color,
-                                                                fontSize = 11.sp,
-                                                                fontWeight = FontWeight.Bold
-                                                            )
-                                                        }
-
-                                                        // Line 2+: repayments listed on their own line
-                                                        repayments.forEachIndexed { repIdx, rep ->
-                                                            val repDateStr = SimpleDateFormat("dd MMM, hh:mm a", Locale.US).format(Date(rep.timestamp))
-                                                            Row(
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .padding(top = 4.dp, start = 8.dp),
-                                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                                verticalAlignment = Alignment.CenterVertically
-                                                            ) {
-                                                                Row(
-                                                                    verticalAlignment = Alignment.CenterVertically,
-                                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                                ) {
-                                                                    Text(
-                                                                        text = "Repaid",
-                                                                        color = PrimaryBlue,
-                                                                        fontSize = 10.sp,
-                                                                        fontWeight = FontWeight.Medium
-                                                                    )
-                                                                    Text(
-                                                                        text = convertToBengaliNumber(repDateStr),
-                                                                        color = Color(0xFF64748B),
-                                                                        fontSize = 8.sp
-                                                                    )
-                                                                }
-                                                                Text(
-                                                                    text = "৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", rep.amount)),
-                                                                    color = Color(0xFF475569),
-                                                                    fontSize = 10.sp,
-                                                                    fontWeight = FontWeight.Medium
-                                                                )
-                                                            }
-                                                        }
-
-                                                        Divider(color = Color(0xFFF1F5F9), thickness = 0.5.dp, modifier = Modifier.padding(vertical = 6.dp))
-
-                                                        // Bottom Line: পরিশোধ যোগ(বাটন) বাকী: <amount> টাকা
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            Button(
-                                                                onClick = { showAddRepaymentDialogForTx = tx },
-                                                                colors = ButtonDefaults.buttonColors(
-                                                                    containerColor = SoftFabContainer,
-                                                                    contentColor = PrimaryBlue
-                                                                ),
-                                                                shape = RoundedCornerShape(8.dp),
-                                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                                modifier = Modifier.height(24.dp)
-                                                            ) {
-                                                                Text("Add Pay ➕", fontSize = 9.sp, color = PrimaryBlue, fontWeight = FontWeight.Bold)
-                                                            }
-
-                                                            Row(
-                                                                verticalAlignment = Alignment.CenterVertically,
-                                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                            ) {
-                                                                Text(
-                                                                    text = "Remaining:",
-                                                                    color = Color(0xFF64748B),
-                                                                    fontSize = 10.sp,
-                                                                    fontWeight = FontWeight.Medium
-                                                                )
-                                                                val remainingColor = if (isFullyPaid) Color(0xFF2E7D32) else Color(0xFFC62828)
-                                                                val remainingWeight = if (isFullyPaid) FontWeight.Normal else FontWeight.Bold
-                                                                val remainingText = if (isFullyPaid) "Fully Paid ✅" else "৳" + convertToBengaliNumber(String.format(Locale.US, "%,.0f", remaining))
-                                                                Text(
-                                                                    text = remainingText,
-                                                                    color = remainingColor,
-                                                                    fontSize = 10.sp,
-                                                                    fontWeight = remainingWeight
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            Icon(
+                                                imageVector = Icons.Default.Edit,
+                                                contentDescription = "Edit Person Name",
+                                                tint = PrimaryBlue,
+                                                modifier = Modifier.size(15.dp)
+                                            )
                                         }
                                     }
                                 }
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = "Open Person Account",
+                                    tint = PrimaryBlue.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
                     }
@@ -4388,681 +4249,18 @@ fun DuesLedgerSessionView(
         }
     }
 
-    // Add Transaction for specific person Dialog
-    if (showAddTxDialogForPerson != null) {
-        val person = showAddTxDialogForPerson!!
-        var quickAmountInput by remember { mutableStateOf("") }
-        var quickCategoryInput by remember { mutableStateOf("") }
-        var quickDateTime by remember { mutableStateOf(System.currentTimeMillis()) }
-
-        val calendar = remember { Calendar.getInstance() }
-        val dateSdf = remember { SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.US) }
-        var dateTimeString by remember { mutableStateOf(dateSdf.format(Date(quickDateTime))) }
-
-        val datePickerDialog = android.app.DatePickerDialog(
-            context,
-            { _, year, month, dayOfMonth ->
-                calendar.timeInMillis = quickDateTime
-                calendar.set(Calendar.YEAR, year)
-                calendar.set(Calendar.MONTH, month)
-                calendar.set(Calendar.DAY_OF_MONTH, dayOfMonth)
-                
-                android.app.TimePickerDialog(
-                    context,
-                    { _, hourOfDay, minute ->
-                        calendar.set(Calendar.HOUR_OF_DAY, hourOfDay)
-                        calendar.set(Calendar.MINUTE, minute)
-                        quickDateTime = calendar.timeInMillis
-                        dateTimeString = dateSdf.format(Date(quickDateTime))
-                    },
-                    calendar.get(Calendar.HOUR_OF_DAY),
-                    calendar.get(Calendar.MINUTE),
-                    false
-                ).show()
-            },
-            calendar.get(Calendar.YEAR),
-            calendar.get(Calendar.MONTH),
-            calendar.get(Calendar.DAY_OF_MONTH)
-        )
-
-        Dialog(
-            onDismissRequest = { showAddTxDialogForPerson = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .heightIn(max = 580.dp)
-                    .padding(vertical = 12.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "➕ New Transaction (${person.name})",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF0F172A)
-                    )
-                    OutlinedTextField(
-                        value = quickAmountInput,
-                        onValueChange = { quickAmountInput = it },
-                        placeholder = { Text("Amount ৳", fontSize = 14.sp) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color(0xFF0F172A),
-                            unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = PrimaryBlue,
-                            unfocusedBorderColor = Color(0xFFCBD5E1)
-                        ),
-                        textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                    )
-                    OutlinedTextField(
-                        value = quickCategoryInput,
-                        onValueChange = { quickCategoryInput = it },
-                        placeholder = { Text("Description (e.g. loan, payment)", fontSize = 14.sp) },
-                        singleLine = false,
-                        maxLines = 3,
-                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color(0xFF0F172A),
-                            unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = PrimaryBlue,
-                            unfocusedBorderColor = Color(0xFFCBD5E1)
-                        ),
-                        textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                    )
-
-                    // Date & Time selection field
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                calendar.timeInMillis = quickDateTime
-                                datePickerDialog.show()
-                            }
-                    ) {
-                        OutlinedTextField(
-                            value = convertToBengaliNumber(dateTimeString),
-                            onValueChange = { },
-                            readOnly = true,
-                            enabled = false,
-                            label = { Text("Date & Time", fontSize = 11.sp) },
-                            trailingIcon = {
-                                Icon(Icons.Default.DateRange, contentDescription = "Select Date & Time", tint = PrimaryBlue)
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                disabledTextColor = Color(0xFF0F172A),
-                                disabledBorderColor = Color(0xFFCBD5E1),
-                                disabledLabelColor = Color(0xFF64748B)
-                            ),
-                            textStyle = LocalTextStyle.current.copy(fontSize = 13.sp)
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                val amt = quickAmountInput.toDoubleOrNull() ?: 0.0
-                                if (amt > 0.0) {
-                                    val desc = quickCategoryInput.trim().ifEmpty { "Gave Money" }
-                                    viewModel.viewModelScope.launch {
-                                        viewModel.dao.insertTransaction(
-                                            TransactionEntity(
-                                                amount = amt,
-                                                type = "EXPENSE",
-                                                category = "Account",
-                                                dateTime = quickDateTime,
-                                                note = desc,
-                                                personName = person.name,
-                                                isPersonal = true
-                                            )
-                                        )
-                                    }
-                                    showAddTxDialogForPerson = null
-                                    Toast.makeText(context, "Transaction saved successfully!", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Please enter a valid amount!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier.weight(1f).height(34.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC62828)),
-                            shape = RoundedCornerShape(6.dp),
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Text("I Gave 📉", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                        }
-
-                        Button(
-                            onClick = {
-                                val amt = quickAmountInput.toDoubleOrNull() ?: 0.0
-                                if (amt > 0.0) {
-                                    val desc = quickCategoryInput.trim().ifEmpty { "Received Money" }
-                                    viewModel.viewModelScope.launch {
-                                        viewModel.dao.insertTransaction(
-                                            TransactionEntity(
-                                                amount = amt,
-                                                type = "INCOME",
-                                                category = "Account",
-                                                dateTime = quickDateTime,
-                                                note = desc,
-                                                personName = person.name,
-                                                isPersonal = true
-                                            )
-                                        )
-                                    }
-                                    showAddTxDialogForPerson = null
-                                    Toast.makeText(context, "Transaction saved successfully!", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Please enter a valid amount!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            modifier = Modifier.weight(1f).height(34.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                            shape = RoundedCornerShape(6.dp),
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Text("I Got 📈", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Add Repayment Dialog
-    if (showAddRepaymentDialogForTx != null) {
-        val tx = showAddRepaymentDialogForTx!!
-        var repaymentAmountInput by remember { mutableStateOf("") }
-
-        Dialog(onDismissRequest = { showAddRepaymentDialogForTx = null }) {
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(12.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .padding(14.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "💸 Add New Repayment",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF0F172A)
-                    )
-                    OutlinedTextField(
-                        value = repaymentAmountInput,
-                        onValueChange = { repaymentAmountInput = it },
-                        placeholder = { Text("Amount ৳", fontSize = 14.sp) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color(0xFF0F172A),
-                            unfocusedTextColor = Color(0xFF0F172A),
-                            focusedBorderColor = Color(0xFF2E7D32),
-                            unfocusedBorderColor = Color(0xFFCBD5E1)
-                        ),
-                        textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = { showAddRepaymentDialogForTx = null }) {
-                            Text("Cancel", fontSize = 11.sp, color = Color(0xFF64748B))
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Button(
-                            onClick = {
-                                val amt = repaymentAmountInput.toDoubleOrNull() ?: 0.0
-                                if (amt > 0.0) {
-                                    val repayments = parseRepayments(tx.repaymentsCsv).toMutableList()
-                                    val currentPaid = repayments.sumOf { it.amount }
-                                    val totalPaid = currentPaid + amt
-
-                                    if (totalPaid > tx.amount + 0.001) {
-                                        val remaining = maxOf(0.0, tx.amount - currentPaid)
-                                        val remainingStr = if (remaining % 1.0 == 0.0) remaining.toInt().toString() else String.format(Locale.US, "%.2f", remaining)
-                                        Toast.makeText(
-                                            context,
-                                            "Repayment amount cannot exceed remaining balance! (Max remaining: ৳$remainingStr)",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                        return@Button
-                                    }
-
-                                    repayments.add(Repayment(amt, System.currentTimeMillis()))
-                                    val updatedCsv = formatRepayments(repayments)
-
-                                    viewModel.viewModelScope.launch {
-                                        viewModel.dao.updateTransaction(
-                                            tx.copy(
-                                                repaymentsCsv = updatedCsv,
-                                                paidAmount = totalPaid
-                                            )
-                                        )
-                                    }
-                                    showAddRepaymentDialogForTx = null
-                                    Toast.makeText(context, "Repayment added successfully!", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Please enter a valid amount!", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                            shape = RoundedCornerShape(6.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("Save", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Edit Transaction and Repayments Dialog
-    if (showEditTransactionAndRepaymentsDialog != null) {
-        val tx = showEditTransactionAndRepaymentsDialog!!
-        var categoryInput by remember { mutableStateOf(tx.category) }
-        var amountInput by remember { mutableStateOf(tx.amount.toString()) }
-        var dateTimeInput by remember { mutableStateOf(viewModel.formatDateTime(tx.dateTime)) }
-        var typeInput by remember { mutableStateOf(tx.type) }
-
-        val initialRepayments = remember(tx.repaymentsCsv) { parseRepayments(tx.repaymentsCsv) }
-        var repaymentsState by remember { mutableStateOf(initialRepayments) }
-
-        Dialog(
-            onDismissRequest = { showEditTransactionAndRepaymentsDialog = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .heightIn(max = 580.dp)
-                    .padding(vertical = 12.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp)
-                ) {
-                    Text(
-                        text = "✏️ Edit Transaction & Repayments",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF0F172A),
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Button(
-                                onClick = { typeInput = "EXPENSE" },
-                                modifier = Modifier.weight(1f).height(32.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (typeInput == "EXPENSE") Color(0xFFC62828) else Color(0xFFF1F5F9),
-                                    contentColor = if (typeInput == "EXPENSE") Color.White else Color(0xFF0F172A)
-                                ),
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(0.dp)
-                            ) {
-                                Text("I Gave 📉", fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                            }
-
-                            Button(
-                                onClick = { typeInput = "INCOME" },
-                                modifier = Modifier.weight(1f).height(32.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (typeInput == "INCOME") Color(0xFF2E7D32) else Color(0xFFF1F5F9),
-                                    contentColor = if (typeInput == "INCOME") Color.White else Color(0xFF0F172A)
-                                ),
-                                shape = RoundedCornerShape(6.dp),
-                                contentPadding = PaddingValues(0.dp)
-                            ) {
-                                Text("I Got 📈", fontWeight = FontWeight.Bold, fontSize = 10.sp)
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = categoryInput,
-                            onValueChange = { categoryInput = it },
-                            label = { Text("Description", fontSize = 11.sp) },
-                            singleLine = false,
-                            maxLines = 3,
-                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color(0xFF0F172A),
-                                unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = PrimaryBlue,
-                                unfocusedBorderColor = Color(0xFFCBD5E1)
-                            ),
-                            textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                        )
-
-                        OutlinedTextField(
-                            value = amountInput,
-                            onValueChange = { amountInput = it },
-                            label = { Text("Main Amount ৳", fontSize = 11.sp) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color(0xFF0F172A),
-                                unfocusedTextColor = Color(0xFF0F172A),
-                                focusedBorderColor = PrimaryBlue,
-                                unfocusedBorderColor = Color(0xFFCBD5E1)
-                            ),
-                            textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                        )
-
-                        val calendar = Calendar.getInstance()
-                        if (dateTimeInput.isNotEmpty()) {
-                            try {
-                                val parsedDate = viewModel.parseDateTime(dateTimeInput)
-                                calendar.timeInMillis = parsedDate
-                            } catch (e: Exception) {}
-                        }
-
-                        val datePickerDialog = android.app.DatePickerDialog(
-                            context,
-                            { _, year, month, dayOfMonth ->
-                                calendar.set(Calendar.YEAR, year)
-                                calendar.set(Calendar.MONTH, month)
-                                calendar.set(Calendar.DAY_OF_MONTH, dayOfMonth)
-                                
-                                android.app.TimePickerDialog(
-                                    context,
-                                    { _, hourOfDay, minute ->
-                                        calendar.set(Calendar.HOUR_OF_DAY, hourOfDay)
-                                        calendar.set(Calendar.MINUTE, minute)
-                                        val sdf = SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.getDefault())
-                                        dateTimeInput = sdf.format(calendar.time)
-                                    },
-                                    calendar.get(Calendar.HOUR_OF_DAY),
-                                    calendar.get(Calendar.MINUTE),
-                                    false
-                                ).show()
-                            },
-                            calendar.get(Calendar.YEAR),
-                            calendar.get(Calendar.MONTH),
-                            calendar.get(Calendar.DAY_OF_MONTH)
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { datePickerDialog.show() }
-                        ) {
-                            OutlinedTextField(
-                                value = dateTimeInput,
-                                onValueChange = { },
-                                readOnly = true,
-                                enabled = false,
-                                label = { Text("Date (YYYY-MM-DD HH:MM)", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    disabledTextColor = Color(0xFF0F172A),
-                                    disabledBorderColor = Color(0xFFCBD5E1),
-                                    disabledPlaceholderColor = Color(0xFF64748B)
-                                ),
-                                textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                            )
-                        }
-
-                        if (repaymentsState.isNotEmpty()) {
-                            Text(
-                                text = "💸 Repayments List:",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF475569)
-                            )
-
-                            repaymentsState.forEachIndexed { index, repayment ->
-                                var repAmt by remember(repayment) { mutableStateOf(repayment.amount.toString()) }
-                                var repDate by remember(repayment) { mutableStateOf(viewModel.formatDateTime(repayment.timestamp)) }
-
-                                val repCalendar = Calendar.getInstance().apply { timeInMillis = repayment.timestamp }
-                                val repDatePickerDialog = android.app.DatePickerDialog(
-                                    context,
-                                    { _, year, month, dayOfMonth ->
-                                        repCalendar.set(Calendar.YEAR, year)
-                                        repCalendar.set(Calendar.MONTH, month)
-                                        repCalendar.set(Calendar.DAY_OF_MONTH, dayOfMonth)
-                                        
-                                        android.app.TimePickerDialog(
-                                            context,
-                                            { _, hourOfDay, minute ->
-                                                repCalendar.set(Calendar.HOUR_OF_DAY, hourOfDay)
-                                                repCalendar.set(Calendar.MINUTE, minute)
-                                                val ts = repCalendar.timeInMillis
-                                                repaymentsState = repaymentsState.toMutableList().apply {
-                                                    this[index] = Repayment(repaymentsState[index].amount, ts)
-                                                }
-                                                repDate = SimpleDateFormat("yyyy-MM-dd hh:mm a", Locale.getDefault()).format(Date(ts))
-                                            },
-                                            repCalendar.get(Calendar.HOUR_OF_DAY),
-                                            repCalendar.get(Calendar.MINUTE),
-                                            false
-                                        ).show()
-                                    },
-                                    repCalendar.get(Calendar.YEAR),
-                                    repCalendar.get(Calendar.MONTH),
-                                    repCalendar.get(Calendar.DAY_OF_MONTH)
-                                )
-
-                                Card(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC)),
-                                    border = BorderStroke(0.5.dp, Color(0xFFE2E8F0))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        OutlinedTextField(
-                                            value = repAmt,
-                                            onValueChange = {
-                                                repAmt = it
-                                                val dVal = it.toDoubleOrNull() ?: 0.0
-                                                repaymentsState = repaymentsState.toMutableList().apply {
-                                                    this[index] = Repayment(dVal, repaymentsState[index].timestamp)
-                                                }
-                                            },
-                                            label = { Text("৳", fontSize = 10.sp) },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1f),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedTextColor = Color(0xFF0F172A),
-                                                unfocusedTextColor = Color(0xFF0F172A),
-                                                focusedBorderColor = PrimaryBlue,
-                                                unfocusedBorderColor = Color(0xFFCBD5E1)
-                                            ),
-                                            textStyle = LocalTextStyle.current.copy(fontSize = 13.sp)
-                                        )
-
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1.8f)
-                                                .clickable { repDatePickerDialog.show() }
-                                        ) {
-                                            OutlinedTextField(
-                                                value = repDate,
-                                                onValueChange = { },
-                                                readOnly = true,
-                                                enabled = false,
-                                                label = { Text("Date", fontSize = 10.sp) },
-                                                singleLine = true,
-                                                modifier = Modifier.fillMaxWidth(),
-                                                colors = OutlinedTextFieldDefaults.colors(
-                                                    disabledTextColor = Color(0xFF0F172A),
-                                                    disabledBorderColor = Color(0xFFCBD5E1),
-                                                    disabledPlaceholderColor = Color(0xFF64748B)
-                                                ),
-                                                textStyle = LocalTextStyle.current.copy(fontSize = 13.sp)
-                                            )
-                                        }
-
-                                        IconButton(
-                                            onClick = {
-                                                repaymentsState = repaymentsState.toMutableList().apply {
-                                                    removeAt(index)
-                                                }
-                                            },
-                                            modifier = Modifier.size(24.dp)
-                                        ) {
-                                            Text("🗑️", fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        TextButton(onClick = { showEditTransactionAndRepaymentsDialog = null }) {
-                            Text("Cancel", fontSize = 11.sp, color = Color(0xFF64748B))
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Button(
-                            onClick = {
-                                val finalAmt = amountInput.toDoubleOrNull() ?: tx.amount
-                                val finalCategory = categoryInput.trim().ifEmpty { tx.category }
-                                val finalTime = viewModel.parseDateTime(dateTimeInput)
-
-                                val filteredRepayments = repaymentsState.filter { it.amount > 0.0 }
-                                val finalPaid = filteredRepayments.sumOf { it.amount }
-
-                                if (finalPaid > finalAmt + 0.001) {
-                                    val paidStr = if (finalPaid % 1.0 == 0.0) finalPaid.toInt().toString() else String.format(Locale.US, "%.2f", finalPaid)
-                                    val amtStr = if (finalAmt % 1.0 == 0.0) finalAmt.toInt().toString() else String.format(Locale.US, "%.2f", finalAmt)
-                                    Toast.makeText(
-                                        context,
-                                        "Paid amount (৳$paidStr) cannot exceed total transaction amount (৳$amtStr)!",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                    return@Button
-                                }
-
-                                val updatedCsv = formatRepayments(filteredRepayments)
-
-                                viewModel.viewModelScope.launch {
-                                    viewModel.dao.updateTransaction(
-                                        tx.copy(
-                                            amount = finalAmt,
-                                            type = typeInput,
-                                            category = finalCategory,
-                                            dateTime = finalTime,
-                                            repaymentsCsv = updatedCsv,
-                                            paidAmount = finalPaid
-                                        )
-                                    )
-                                }
-                                showEditTransactionAndRepaymentsDialog = null
-                                Toast.makeText(context, "Transaction updated successfully!", Toast.LENGTH_SHORT).show()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
-                            shape = RoundedCornerShape(6.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("Save", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Person Name Editor Dialog
     if (showEditPersonDialog && personToEdit != null) {
-        AlertDialog(
-            onDismissRequest = {
+        com.example.ui.screens.EditPersonNameDialog(
+            person = personToEdit!!,
+            onDismiss = {
                 showEditPersonDialog = false
                 personToEdit = null
             },
-            title = { Text("Edit Name", color = Color(0xFF0F172A), fontWeight = FontWeight.Bold, fontSize = 14.sp) },
-            text = {
-                OutlinedTextField(
-                    value = editPersonNameInput,
-                    onValueChange = { editPersonNameInput = it },
-                    placeholder = { Text("Enter new name", fontSize = 14.sp) },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color(0xFF0F172A),
-                        unfocusedTextColor = Color(0xFF0F172A),
-                        focusedBorderColor = PrimaryBlue,
-                        unfocusedBorderColor = Color(0xFFCBD5E1)
-                    ),
-                    textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val newName = editPersonNameInput.trim()
-                        if (newName.isNotEmpty()) {
-                            viewModel.updatePersonName(personToEdit!!, newName)
-                            showEditPersonDialog = false
-                            personToEdit = null
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text("Save", color = Color.White, fontSize = 11.sp)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showEditPersonDialog = false
-                        personToEdit = null
-                    }
-                ) {
-                    Text("Cancel", color = Color(0xFF64748B), fontSize = 11.sp)
-                }
-            },
-            containerColor = Color.White,
-            shape = RoundedCornerShape(12.dp)
+            onSave = { newName ->
+                viewModel.updatePersonName(personToEdit!!, newName)
+                showEditPersonDialog = false
+                personToEdit = null
+            }
         )
     }
 }
