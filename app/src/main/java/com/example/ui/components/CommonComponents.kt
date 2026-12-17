@@ -840,7 +840,7 @@ fun EmptyStateView(
     }
 }
 
-fun Modifier.heroWaveBackground(): Modifier = this.drawWithCache {
+fun Modifier.heroWaveBackground(scrimAlpha: Float = 0.15f): Modifier = this.drawWithCache {
     val w = size.width
     val h = size.height
 
@@ -956,6 +956,9 @@ fun Modifier.heroWaveBackground(): Modifier = this.drawWithCache {
             drawPath(path = rightInnerRibbonPath, brush = rightInnerRibbonBrush)
             drawPath(path = leftWavePath, brush = leftWaveBrush)
             drawPath(path = lowerLeftSwellPath, brush = lowerLeftSwellBrush)
+        }
+        if (scrimAlpha > 0f) {
+            drawRect(color = Color.Black.copy(alpha = scrimAlpha.coerceIn(0f, 1f)))
         }
     }
 }

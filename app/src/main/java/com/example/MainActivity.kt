@@ -637,6 +637,7 @@ class FinanceViewModel(
 
     fun removeSavedAccount(uid: String) {
         if (currentUserState?.uid == uid) return
+        val removed = savedAccounts.firstOrNull { it.uid == uid }
         val nextList = savedAccounts.filterNot { it.uid == uid }
         savedAccounts = nextList
         persistSavedAccounts(nextList)
@@ -644,6 +645,10 @@ class FinanceViewModel(
         setPendingPush(uid, false)
         setLastSyncedHash(uid, "")
         setPendingSignInRestore(uid, false)
+        try {
+            com.example.MenegerApplication.signOutAccountApp(appContext, uid, removed?.email)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun offlineSnapshotFile(uid: String): File? {
@@ -740,17 +745,14 @@ class FinanceViewModel(
     }
 
     init {
+        savedAccounts = loadSavedAccounts()
         val startupUser = try { com.example.MenegerApplication.getFirebaseAuthSafe()?.currentUser } catch (e: Throwable) { null }
         lastObservedAuthUid = startupUser?.uid
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val loadedAccounts = loadSavedAccounts()
-                withContext(Dispatchers.Main) {
-                    if (savedAccounts.isEmpty()) {
-                        savedAccounts = loadedAccounts
-                    }
-                    if (startupUser != null) {
+                if (startupUser != null) {
+                    withContext(Dispatchers.Main) {
                         upsertSavedAccount(startupUser)
                     }
                 }
@@ -1339,6 +1341,8 @@ class FinanceViewModel(
                     val prevUid = prevUser.uid
                     val prevJson = generateBackupJsonFromDb(pretty = false)
                     if (prevJson.isNotEmpty()) {
+                        // Always cache per-account local snapshot so 1-tap switching is instant online or offline
+                        saveOfflineSnapshot(prevUid, prevJson)
                         val prevHash = sha256Hex(prevJson)
                         val needsPush = isPendingPush(prevUid) || prevHash != getLastSyncedHash(prevUid)
                         if (needsPush) {
@@ -1348,9 +1352,7 @@ class FinanceViewModel(
                             if (pushRes?.isSuccess == true) {
                                 setLastSyncedHash(prevUid, prevHash)
                                 setPendingPush(prevUid, false)
-                                deleteOfflineSnapshot(prevUid)
                             } else {
-                                saveOfflineSnapshot(prevUid, prevJson)
                                 setPendingPush(prevUid, true)
                             }
                         }
@@ -1413,11 +1415,9 @@ class FinanceViewModel(
                     }
 
                     val offlineSnap = readOfflineSnapshot(newUser.uid)
-                    if (!offlineSnap.isNullOrBlank() && isPendingPush(newUser.uid)) {
-                        val restored = restoreFromJsonString(offlineSnap)
-                        if (restored) {
-                            deleteOfflineSnapshot(newUser.uid)
-                        }
+                    if (!offlineSnap.isNullOrBlank()) {
+                        restoreFromJsonString(offlineSnap)
+                        val pendingPushForNewUser = isPendingPush(newUser.uid)
                         lastObservedAuthUid = newUser.uid
                         syncedCloudUid = newUser.uid
                         isRestoringOrSyncing = false
@@ -1427,9 +1427,17 @@ class FinanceViewModel(
                             isConnectingToCloud = false
                             isSyncingFromCloud = false
                             isCloudSyncError = false
-                            cloudSyncStatusMessage = "অফলাইন ব্যাকআপ রিস্টোর হয়েছে"
+                            cloudSyncStatusMessage = if (pendingPushForNewUser) {
+                                "অফলাইন ব্যাকআপ রিস্টোর হয়েছে"
+                            } else {
+                                "ক্লাউড সিঙ্ক সক্রিয়"
+                            }
                         }
-                        pushDataToCloud()
+                        if (pendingPushForNewUser) {
+                            pushDataToCloud()
+                        } else {
+                            syncFromCloud(newUser.uid, isManualRestore = false, fromSignIn = false)
+                        }
                         return@withContext
                     }
 
@@ -1441,6 +1449,60 @@ class FinanceViewModel(
                     onUserAuthenticated(newUser.uid)
                 }
             }
+        }
+    }
+
+    suspend fun switchToSavedAccountDirect(
+        context: Context,
+        targetAccount: SavedAccountInfo
+    ): Result<FirebaseUser> {
+        val currentActive = try {
+            com.example.MenegerApplication.getFirebaseAuthSafe(context)?.currentUser
+        } catch (_: Throwable) {
+            null
+        }
+        if (currentActive?.uid == targetAccount.uid) {
+            upsertSavedAccount(currentActive)
+            return Result.success(currentActive)
+        }
+
+        val targetApp = com.example.MenegerApplication.findFirebaseAppForAccount(
+            context = context,
+            uid = targetAccount.uid,
+            email = targetAccount.email
+        ) ?: return Result.failure(IllegalStateException("SESSION_NOT_STORED"))
+
+        val targetUser = try {
+            FirebaseAuth.getInstance(targetApp).currentUser
+        } catch (_: Throwable) {
+            null
+        } ?: return Result.failure(IllegalStateException("SESSION_NOT_STORED"))
+
+        val prevAppName = com.example.MenegerApplication.getActiveAccountAppName(context)
+        var switchBackup: Pair<String, String>? = null
+        return try {
+            isAccountSwitchInProgress = true
+            if (currentActive != null) {
+                switchBackup = prepareForAccountSwitch(currentActive)
+            }
+            com.example.MenegerApplication.setActiveAccountAppName(context, targetApp.name)
+            completeAccountSwitch(targetUser, switchBackup)
+            switchBackup = null
+            Result.success(targetUser)
+        } catch (e: CancellationException) {
+            com.example.MenegerApplication.setActiveAccountAppName(context, prevAppName)
+            if (switchBackup != null) {
+                rollbackAccountSwitch(switchBackup.first, switchBackup.second)
+            }
+            throw e
+        } catch (t: Throwable) {
+            com.example.MenegerApplication.setActiveAccountAppName(context, prevAppName)
+            if (switchBackup != null) {
+                rollbackAccountSwitch(switchBackup.first, switchBackup.second)
+            }
+            Result.failure(t)
+        } finally {
+            isAccountSwitchInProgress = false
         }
     }
 
@@ -1457,6 +1519,7 @@ class FinanceViewModel(
                     if (prevUid != null) {
                         val localJson = generateBackupJsonFromDb(pretty = false)
                         if (localJson.isNotEmpty()) {
+                            saveOfflineSnapshot(prevUid, localJson)
                             val localHash = sha256Hex(localJson)
                             val needsPush = isPendingPush(prevUid) || localHash != getLastSyncedHash(prevUid)
                             if (needsPush) {
@@ -1466,9 +1529,7 @@ class FinanceViewModel(
                                 if (pushRes?.isSuccess == true) {
                                     setLastSyncedHash(prevUid, localHash)
                                     setPendingPush(prevUid, false)
-                                    deleteOfflineSnapshot(prevUid)
                                 } else {
-                                    saveOfflineSnapshot(prevUid, localJson)
                                     setPendingPush(prevUid, true)
                                 }
                             }
@@ -1484,6 +1545,10 @@ class FinanceViewModel(
                     isRestoringOrSyncing = false
                     try {
                         com.example.MenegerApplication.getFirebaseAuthSafe()?.signOut()
+                        com.example.MenegerApplication.setActiveAccountAppName(
+                            appContext,
+                            com.google.firebase.FirebaseApp.DEFAULT_APP_NAME
+                        )
                     } catch (e: Throwable) {
                         e.printStackTrace()
                     }
@@ -3239,6 +3304,7 @@ fun AppHeader(
 
         coroutineScope.launch {
             var switchBackup: Pair<String, String>? = null
+            val prevAppName = com.example.MenegerApplication.getActiveAccountAppName(context)
             try {
                 val activity = context.findActivity()
                 if (activity == null) {
@@ -3259,18 +3325,23 @@ fun AppHeader(
                     val googleIdToken = googleCred.idToken
                     val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
                     com.example.MenegerApplication.initFirebase(context)
-                    val auth = com.example.MenegerApplication.getFirebaseAuthSafe(context)
-                        ?: try { FirebaseAuth.getInstance() } catch (t: Throwable) { null }
-                    if (auth == null) {
-                        Toast.makeText(context, "Firebase initialization failed. Please check network/config.", Toast.LENGTH_LONG).show()
-                        return@launch
-                    }
-
-                    val prevUser = try { auth.currentUser } catch (_: Throwable) { null }
+                    val activeAuth = com.example.MenegerApplication.getFirebaseAuthSafe(context)
+                    val prevUser = try { activeAuth?.currentUser } catch (_: Throwable) { null }
                     if (prevUser != null && !prevUser.email.isNullOrBlank() && prevUser.email.equals(selectedEmail, ignoreCase = true)) {
                         viewModel.upsertSavedAccount(prevUser)
                         Toast.makeText(context, "Already signed in as ${prevUser.displayName ?: prevUser.email}", Toast.LENGTH_SHORT).show()
                         showAuthDialog = false
+                        return@launch
+                    }
+
+                    val targetApp = com.example.MenegerApplication.getOrCreateAccountFirebaseApp(context, selectedEmail)
+                    val targetAuth = if (targetApp != null) {
+                        FirebaseAuth.getInstance(targetApp)
+                    } else {
+                        activeAuth ?: try { FirebaseAuth.getInstance() } catch (_: Throwable) { null }
+                    }
+                    if (targetAuth == null) {
+                        Toast.makeText(context, "Firebase initialization failed. Please check network/config.", Toast.LENGTH_LONG).show()
                         return@launch
                     }
 
@@ -3279,9 +3350,15 @@ fun AppHeader(
                         switchBackup = viewModel.prepareForAccountSwitch(prevUser)
                     }
 
-                    auth.signInWithCredential(authCredential).await()
-                    val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
+                    val existingTargetUser = try { targetAuth.currentUser } catch (_: Throwable) { null }
+                    if (existingTargetUser == null || !existingTargetUser.email.equals(selectedEmail, ignoreCase = true)) {
+                        targetAuth.signInWithCredential(authCredential).await()
+                    }
+                    val signedInUser = try { targetAuth.currentUser } catch (e: Throwable) { null }
                     if (signedInUser != null) {
+                        if (targetApp != null) {
+                            com.example.MenegerApplication.setActiveAccountAppName(context, targetApp.name)
+                        }
                         val isSwitch = prevUser != null && prevUser.uid != signedInUser.uid
                         viewModel.completeAccountSwitch(signedInUser, switchBackup)
                         switchBackup = null
@@ -3292,6 +3369,7 @@ fun AppHeader(
                         }
                         Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
                     } else {
+                        com.example.MenegerApplication.setActiveAccountAppName(context, prevAppName)
                         if (switchBackup != null) {
                             viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
                             switchBackup = null
@@ -3305,11 +3383,13 @@ fun AppHeader(
             } catch (e: GetCredentialCancellationException) {
                 android.util.Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
             } catch (e: CancellationException) {
+                com.example.MenegerApplication.setActiveAccountAppName(context, prevAppName)
                 if (switchBackup != null) {
                     viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
                 }
                 throw e
             } catch (e: Throwable) {
+                com.example.MenegerApplication.setActiveAccountAppName(context, prevAppName)
                 if (switchBackup != null) {
                     viewModel.rollbackAccountSwitch(switchBackup.first, switchBackup.second)
                 }
@@ -3339,6 +3419,39 @@ fun AppHeader(
         }
     }
 
+    fun switchToAccountDirectly(account: SavedAccountInfo) {
+        if (isSigningIn) return
+        isSigningIn = true
+        coroutineScope.launch {
+            try {
+                val result = viewModel.switchToSavedAccountDirect(context, account)
+                if (result.isSuccess) {
+                    val switchedUser = result.getOrNull()
+                    Toast.makeText(
+                        context,
+                        "Switched to ${switchedUser?.displayName ?: account.email.ifBlank { "account" }}! 🎉",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    val err = result.exceptionOrNull()
+                    if (err?.message == "SESSION_NOT_STORED") {
+                        isSigningIn = false
+                        launchGoogleSignIn()
+                        return@launch
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Switch failed: ${err?.localizedMessage ?: err?.message ?: "Unknown error"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } finally {
+                isSigningIn = false
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         try {
             val auth = com.example.MenegerApplication.getFirebaseAuthSafe(context) ?: return@LaunchedEffect
@@ -3360,12 +3473,22 @@ fun AppHeader(
                     val result = cm.getCredential(activity, request)
                     val credential = result.credential
                     if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                        val googleIdToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                        val googleCred = GoogleIdTokenCredential.createFrom(credential.data)
+                        val googleIdToken = googleCred.idToken
                         val authCredential = GoogleAuthProvider.getCredential(googleIdToken, null)
-                        auth.signInWithCredential(authCredential).await()
-                        val signedInUser = try { auth.currentUser } catch (e: Throwable) { null }
-                        viewModel.currentUserState = signedInUser
+                        val targetApp = com.example.MenegerApplication.getOrCreateAccountFirebaseApp(context, googleCred.id)
+                        val targetAuth = if (targetApp != null) {
+                            FirebaseAuth.getInstance(targetApp)
+                        } else {
+                            auth
+                        }
+                        targetAuth.signInWithCredential(authCredential).await()
+                        val signedInUser = try { targetAuth.currentUser } catch (e: Throwable) { null }
                         if (signedInUser != null) {
+                            if (targetApp != null) {
+                                com.example.MenegerApplication.setActiveAccountAppName(context, targetApp.name)
+                            }
+                            viewModel.currentUserState = signedInUser
                             viewModel.upsertSavedAccount(signedInUser)
                             viewModel.onUserAuthenticated(signedInUser.uid)
                         }
@@ -3627,7 +3750,7 @@ fun AppHeader(
                                             modifier = Modifier
                                                 .size(36.dp)
                                                 .clip(RoundedCornerShape(10.dp))
-                                                .heroWaveBackground()
+                                                .heroWaveBackground(scrimAlpha = 0f)
                                                 .border(1.dp, HeroCardBorder, RoundedCornerShape(10.dp)),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -3863,7 +3986,7 @@ fun AppHeader(
                                                         .defaultMinSize(minHeight = 52.dp)
                                                         .clip(RoundedCornerShape(12.dp))
                                                         .clickable(enabled = !isSigningIn && !isActiveAccount) {
-                                                            launchGoogleSignIn()
+                                                            switchToAccountDirectly(account)
                                                         }
                                                         .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
                                                         .testTag("saved_account_row_${account.uid}"),
@@ -3999,7 +4122,7 @@ fun AppHeader(
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Icon(
-                                                        imageVector = if (currentUser != null) Icons.Default.SwitchAccount else Icons.Default.PersonAdd,
+                                                        imageVector = if (currentUser != null) Icons.Default.PersonAdd else Icons.Default.Login,
                                                         contentDescription = null,
                                                         tint = PrimaryBlue,
                                                         modifier = Modifier.size(20.dp)
@@ -4007,7 +4130,7 @@ fun AppHeader(
                                                 }
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
-                                                        text = if (currentUser != null) "Add or Switch Account" else "Sign in with Google",
+                                                        text = if (currentUser != null) "Add Another Account" else "Sign in with Google",
                                                         fontSize = 13.5.sp,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = Color(0xFF0F172A)
@@ -4015,8 +4138,8 @@ fun AppHeader(
                                                     Text(
                                                         text = when {
                                                             isSigningIn -> "Connecting to Google..."
-                                                            currentUser != null -> "Login or switch to another Google account"
-                                                            else -> "Add Google account for cloud sync"
+                                                            currentUser != null -> "Add another Google account for 1-tap switch"
+                                                            else -> "Sign in with Google for cloud backup"
                                                         },
                                                         fontSize = 11.sp,
                                                         color = Color(0xFF64748B),
@@ -4044,103 +4167,290 @@ fun AppHeader(
 
                                     Spacer(modifier = Modifier.height(16.dp))
 
-                                    // 3. DATA & STORAGE SECTION
-                                    Text(
-                                        text = "Data & Storage",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF475569),
-                                        letterSpacing = 0.5.sp,
+                                    // 3A. CLOUD GROUP (Backup & Restore)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
-                                    )
-
-                                    val drawerTrashItems by viewModel.trashItems.collectAsState()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Cloud,
+                                            contentDescription = null,
+                                            tint = PrimaryBlue,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Cloud",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF475569),
+                                            letterSpacing = 0.5.sp
+                                        )
+                                    }
 
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
                                         color = Color.White,
                                         border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drawer_cloud_group_card")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Surface(
+                                                onClick = {
+                                                    closeDrawer()
+                                                    if (currentUser != null) {
+                                                        Toast.makeText(context, "Saving data to cloud... ☁️", Toast.LENGTH_SHORT).show()
+                                                        viewModel.pushDataToCloud(showToast = true) { success, errorMsg ->
+                                                            if (success) {
+                                                                Toast.makeText(context, "Data saved to cloud! 🎉", Toast.LENGTH_SHORT).show()
+                                                            } else if (errorMsg != null) {
+                                                                Toast.makeText(context, "Cloud backup failed: $errorMsg", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        }
+                                                    } else {
+                                                        Toast.makeText(context, "Please sign in with Google to backup data", Toast.LENGTH_LONG).show()
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFFEFF6FF),
+                                                border = BorderStroke(1.dp, PrimaryBlue.copy(alpha = 0.22f)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 52.dp)
+                                                    .testTag("drawer_cloud_backup_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.CloudUpload,
+                                                        contentDescription = "Cloud Backup",
+                                                        tint = PrimaryBlue,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Backup",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF0F172A),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+
+                                            Surface(
+                                                onClick = {
+                                                    closeDrawer()
+                                                    if (currentUser != null) {
+                                                        Toast.makeText(context, "ক্লাউড থেকে ডাটা খোঁজা হচ্ছে... 🔄", Toast.LENGTH_SHORT).show()
+                                                        viewModel.syncFromCloud(
+                                                            uid = currentUser.uid,
+                                                            isManualRestore = true,
+                                                            fromSignIn = false
+                                                        ) { _, msg ->
+                                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                        }
+                                                    } else {
+                                                        Toast.makeText(context, "Please sign in with Google to restore data", Toast.LENGTH_LONG).show()
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFFF0FDFA),
+                                                border = BorderStroke(1.dp, Color(0xFF0D9488).copy(alpha = 0.24f)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 52.dp)
+                                                    .testTag("drawer_cloud_restore_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.CloudDownload,
+                                                        contentDescription = "Cloud Restore",
+                                                        tint = Color(0xFF0D9488),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Restore",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF0F172A),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    // 3B. LOCAL STORAGE GROUP (Backup & Restore)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PhoneAndroid,
+                                            contentDescription = null,
+                                            tint = Color(0xFF4F46E5),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Local Storage",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF475569),
+                                            letterSpacing = 0.5.sp
+                                        )
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color.White,
+                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drawer_local_storage_group_card")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Surface(
+                                                onClick = {
+                                                    closeDrawer()
+                                                    onBackupClick()
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFFEEF2FF),
+                                                border = BorderStroke(1.dp, Color(0xFF4F46E5).copy(alpha = 0.22f)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 52.dp)
+                                                    .testTag("drawer_local_backup_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Backup,
+                                                        contentDescription = "Local Backup",
+                                                        tint = Color(0xFF4F46E5),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Backup",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF0F172A),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+
+                                            Surface(
+                                                onClick = {
+                                                    closeDrawer()
+                                                    onRestoreClick()
+                                                },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = Color(0xFFECFDF5),
+                                                border = BorderStroke(1.dp, Color(0xFF059669).copy(alpha = 0.24f)),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 52.dp)
+                                                    .testTag("drawer_local_restore_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Restore,
+                                                        contentDescription = "Local Restore",
+                                                        tint = Color(0xFF059669),
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Restore",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = Color(0xFF0F172A),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    // 3C. TOOLS & INFO GROUP
+                                    val drawerTrashItems by viewModel.trashItems.collectAsState()
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Settings,
+                                            contentDescription = null,
+                                            tint = Color(0xFF64748B),
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Tools & Info",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF475569),
+                                            letterSpacing = 0.5.sp
+                                        )
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color.White,
+                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("drawer_tools_group_card")
                                     ) {
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(4.dp)
                                         ) {
-                                            DrawerActionTile(
-                                                title = "Backup to Cloud",
-                                                subtitle = "Save records to your Google account",
-                                                icon = Icons.Default.CloudUpload,
-                                                iconTint = PrimaryBlue,
-                                                iconBgColor = Color(0xFFEFF6FF)
-                                            ) {
-                                                closeDrawer()
-                                                if (currentUser != null) {
-                                                    Toast.makeText(context, "Saving data to cloud... ☁️", Toast.LENGTH_SHORT).show()
-                                                    viewModel.pushDataToCloud(showToast = true) { success, errorMsg ->
-                                                        if (success) {
-                                                            Toast.makeText(context, "Data saved to cloud! 🎉", Toast.LENGTH_SHORT).show()
-                                                        } else if (errorMsg != null) {
-                                                            Toast.makeText(context, "Cloud backup failed: $errorMsg", Toast.LENGTH_SHORT).show()
-                                                        }
-                                                    }
-                                                } else {
-                                                    Toast.makeText(context, "Please sign in with Google to backup data", Toast.LENGTH_LONG).show()
-                                                }
-                                            }
-
-                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
-
-                                            DrawerActionTile(
-                                                title = "Restore from Cloud",
-                                                subtitle = "Download saved records from cloud",
-                                                icon = Icons.Default.Sync,
-                                                iconTint = Color(0xFF0D9488),
-                                                iconBgColor = Color(0xFFF0FDFA)
-                                            ) {
-                                                closeDrawer()
-                                                if (currentUser != null) {
-                                                    Toast.makeText(context, "ক্লাউড থেকে ডাটা খোঁজা হচ্ছে... 🔄", Toast.LENGTH_SHORT).show()
-                                                    viewModel.syncFromCloud(
-                                                        uid = currentUser.uid,
-                                                        isManualRestore = true,
-                                                        fromSignIn = false
-                                                    ) { _, msg ->
-                                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                                    }
-                                                } else {
-                                                    Toast.makeText(context, "Please sign in with Google to sync data", Toast.LENGTH_LONG).show()
-                                                }
-                                            }
-
-                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
-
-                                            DrawerActionTile(
-                                                title = "Export JSON Backup",
-                                                subtitle = "Save offline backup file to device",
-                                                icon = Icons.Default.Backup,
-                                                iconTint = Color(0xFF4F46E5),
-                                                iconBgColor = Color(0xFFEEF2FF)
-                                            ) {
-                                                closeDrawer()
-                                                onBackupClick()
-                                            }
-
-                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
-
-                                            DrawerActionTile(
-                                                title = "Import JSON Backup",
-                                                subtitle = "Restore data from a backup file",
-                                                icon = Icons.Default.Restore,
-                                                iconTint = Color(0xFF059669),
-                                                iconBgColor = Color(0xFFECFDF5)
-                                            ) {
-                                                closeDrawer()
-                                                onRestoreClick()
-                                            }
-
-                                            HorizontalDivider(color = Color(0xFFF1F5F9), thickness = 1.dp, modifier = Modifier.padding(horizontal = 8.dp))
-
                                             DrawerActionTile(
                                                 title = "Recycle Bin",
                                                 subtitle = "View and restore deleted items",

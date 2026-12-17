@@ -22,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -227,6 +228,28 @@ class AppComprehensiveTest {
             financeDb.close()
             marketDb.close()
         }
+    }
+
+    @Test
+    fun `per-account firebase app helper normalizes emails and persists active app`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val nameA1 = MenegerApplication.accountAppNameForEmail("UserOne@gmail.com")
+        val nameA2 = MenegerApplication.accountAppNameForEmail("  userone@gmail.com  ")
+        val nameB = MenegerApplication.accountAppNameForEmail("usertwo@gmail.com")
+
+        assertNotNull(nameA1)
+        assertEquals(nameA1, nameA2)
+        assertTrue(nameA1 != nameB)
+        assertNull(MenegerApplication.accountAppNameForEmail("   "))
+
+        MenegerApplication.setActiveAccountAppName(context, nameA1!!)
+        assertEquals(nameA1, MenegerApplication.getActiveAccountAppName(context))
+
+        MenegerApplication.setActiveAccountAppName(context, com.google.firebase.FirebaseApp.DEFAULT_APP_NAME)
+        assertEquals(
+            com.google.firebase.FirebaseApp.DEFAULT_APP_NAME,
+            MenegerApplication.getActiveAccountAppName(context)
+        )
     }
 
     @Test
