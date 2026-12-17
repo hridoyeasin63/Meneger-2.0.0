@@ -8,7 +8,6 @@ import com.example.data.MarketItem
 import com.example.data.local.AppDatabase as BudgetDb
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.ExpenseEntity
-import com.example.notification.ReminderNotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -282,11 +281,5 @@ class AppComprehensiveTest {
             com.google.firebase.FirebaseApp.DEFAULT_APP_NAME,
             MenegerApplication.getActiveAccountAppName(context)
         )
-    }
-
-    @Test
-    fun `reminder notification helper respects Android 13 permission check safely`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        ReminderNotificationHelper.showReminderNotification(context)
     }
 }

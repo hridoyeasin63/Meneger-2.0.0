@@ -1,9 +1,6 @@
 package com.example.ui.components
 
 import android.icu.text.SimpleDateFormat
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -83,153 +80,6 @@ fun ConfirmationDialog(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun CategoryFilterDropdown(
-    categories: List<CategoryEntity>,
-    selectedCategoryId: Long,
-    onCategorySelected: (Long) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    var expanded by remember { mutableStateOf(false) }
-
-    val selectedName = if (selectedCategoryId == -1L) {
-        "All Categories"
-    } else {
-        categories.find { it.id == selectedCategoryId }?.name ?: "All Categories"
-    }
-
-    ExposedDropdownMenuBox(
-        expanded = expanded,
-        onExpandedChange = { expanded = !expanded },
-        modifier = modifier.testTag("category_filter_dropdown")
-    ) {
-        OutlinedTextField(
-            value = selectedName,
-            onValueChange = {},
-            readOnly = true,
-            label = { Text("Filter") },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.FilterList,
-                    contentDescription = "Filter"
-                )
-            },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .menuAnchor(type = MenuAnchorType.PrimaryNotEditable, enabled = true)
-                .fillMaxWidth()
-        )
-
-        ExposedDropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            DropdownMenuItem(
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("All Categories (ALL)", fontWeight = FontWeight.Medium)
-                    }
-                },
-                onClick = {
-                    onCategorySelected(-1L)
-                    expanded = false
-                },
-                modifier = Modifier.testTag("filter_option_all")
-            )
-
-            HorizontalDivider()
-
-            categories.forEachIndexed { index, category ->
-                val color = CategoryColors[index % CategoryColors.size]
-                DropdownMenuItem(
-                    text = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(color)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(category.name)
-                        }
-                    },
-                    onClick = {
-                        onCategorySelected(category.id)
-                        expanded = false
-                    },
-                    modifier = Modifier.testTag("filter_option_${category.id}")
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun AnimatedBudgetProgressBar(
-    percentage: Float,
-    modifier: Modifier = Modifier
-) {
-    val clampedPercentage = percentage.coerceIn(0f, 100f)
-    val animatedProgress by animateFloatAsState(
-        targetValue = clampedPercentage / 100f,
-        animationSpec = tween(durationMillis = 800),
-        label = "progress"
-    )
-
-    // Progress colors: 0–30% Green, 31–80% Blue, Above 80% Red
-    val targetColor = when {
-        clampedPercentage <= 30f -> ProgressGreen
-        clampedPercentage <= 80f -> ProgressBlue
-        else -> ExpenseRed
-    }
-
-    val animatedColor by animateColorAsState(
-        targetValue = targetColor,
-        animationSpec = tween(durationMillis = 500),
-        label = "color"
-    )
-
-    Column(modifier = modifier) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "Used Percentage",
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = "%.1f%%".format(percentage),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Bold,
-                color = animatedColor
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        LinearProgressIndicator(
-            progress = { animatedProgress },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(10.dp)
-                .clip(RoundedCornerShape(5.dp)),
-            color = animatedColor,
-            trackColor = animatedColor.copy(alpha = 0.2f)
-        )
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ExpenseItemCard(
@@ -239,7 +89,6 @@ fun ExpenseItemCard(
     categoryIndex: Int = 0,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
-    onMove: () -> Unit,
     isReorderMode: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,

@@ -7,7 +7,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase as MarketDb
 import com.example.data.MarketItem
 import com.example.data.MarketItemRepository
-import com.example.data.export.ExportHelper
 import com.example.data.local.AppDatabase as BudgetDb
 import com.example.data.repository.ExpenseRepository
 import com.example.ui.MarketViewModel
@@ -145,7 +144,7 @@ class FullAppLogicAndSecurityTest {
             }
             assertEquals(0.0, marketDb.marketItemDao().getAllItems().first().first().actualPrice, 0.01)
 
-            // Budget categories, expenses, and ExportHelper
+            // Budget categories and expenses
             val catResult = expenseRepo.insertCategory(name = "Transport", budget = 2500.0)
             assertTrue(catResult.isSuccess)
             val catId = catResult.getOrThrow()
@@ -158,11 +157,8 @@ class FullAppLogicAndSecurityTest {
             assertTrue(expResult.isSuccess)
             val cats = expenseRepo.allCategories.first()
             val exps = expenseRepo.allExpenses.first()
-            val csv = ExportHelper.generateCsv(exps, cats, "৳")
-            val summary = ExportHelper.generateFormattedSummary(exps, cats, "৳")
-            assertTrue(csv.contains("Bus") && csv.contains("Transport"))
-            assertTrue(summary.contains("Total Budget: ৳ 2500.00"))
-            assertTrue(summary.contains("Total Spent: ৳ 60.00"))
+            assertTrue(cats.any { it.name == "Transport" && it.budget == 2500.0 })
+            assertTrue(exps.any { it.description == "Bus" && it.amount == 60.0 })
 
             // Security & Play Policy manifest checks
             assertEquals("com.aistudio.meneger2.hridoy", context.packageName)

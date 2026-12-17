@@ -1,6 +1,5 @@
 package com.example.ui
 
-import android.os.Bundle
 import android.widget.Toast
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -33,7 +32,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -50,9 +48,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.convertToBengaliNumber
 import com.example.data.MarketItem
-import com.example.ui.MarketViewModel
 import com.example.ui.components.heroWaveBackground
 import com.example.ui.theme.*
 
@@ -63,7 +62,7 @@ fun MarketApp(
     viewModel: MarketViewModel = viewModel(factory = MarketViewModel.Factory),
     financeViewModel: com.example.FinanceViewModel? = null
 ) {
-    val items by viewModel.items.collectAsState()
+    val items by viewModel.items.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
 
@@ -1570,72 +1569,4 @@ fun MarketItemRow(
             }
         }
     }
-}
-
-@Composable
-fun PremiumInputField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    placeholder: String,
-    modifier: Modifier = Modifier,
-    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
-    keyboardActions: KeyboardActions = KeyboardActions.Default,
-    singleLine: Boolean = true,
-    leadingIcon: (@Composable () -> Unit)? = null
-) {
-    var isFocused by remember { mutableStateOf(false) }
-    val borderColor = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f) // Distinct clear border
-    val borderWidth = if (isFocused) 1.5.dp else 1.dp
-    val containerColor = if (isFocused) Color.White.copy(alpha = 0.95f) else Color.White.copy(alpha = 0.8f)
-
-    BasicTextField(
-        value = value,
-        onValueChange = onValueChange,
-        keyboardOptions = keyboardOptions,
-        keyboardActions = keyboardActions,
-        singleLine = singleLine,
-        textStyle = TextStyle(
-            fontSize = 13.sp,
-            color = MaterialTheme.colorScheme.onSurface,
-            fontWeight = FontWeight.Medium
-        ),
-        modifier = modifier.onFocusChanged { isFocused = it.isFocused },
-        decorationBox = { innerTextField ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp) // Fixed height to prevent shrinking/resizing on text entry
-                    .background(containerColor, RoundedCornerShape(10.dp))
-                    .border(
-                        width = borderWidth,
-                        color = borderColor,
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                    .padding(horizontal = 12.dp), // Comfortable horizontal padding
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (leadingIcon != null) {
-                    leadingIcon()
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart // Ensures text is perfectly vertically centered
-                ) {
-                    if (value.isEmpty()) {
-                        Text(
-                            text = placeholder,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                        )
-                    }
-                    innerTextField()
-                }
-            }
-        }
-    )
-}
-
-fun convertToBengaliNumber(input: String): String {
-    return input
 }
