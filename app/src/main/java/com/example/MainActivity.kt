@@ -575,12 +575,19 @@ class FinanceViewModel(
         appContext?.getSharedPreferences("cloud_sync_state", Context.MODE_PRIVATE)
     }
 
+    private val savedAccountsLock = Any()
+
     private val savedAccountsPrefs by lazy {
         appContext?.getSharedPreferences("saved_accounts_prefs", Context.MODE_PRIVATE)
     }
 
-    private fun loadSavedAccounts(): List<SavedAccountInfo> {
-        val raw = savedAccountsPrefs?.getString("accounts_json", null) ?: return emptyList()
+    private fun savedAccountsMirrorFile(): File? {
+        val dir = appContext?.filesDir ?: return null
+        return File(dir, "saved_accounts_store.json")
+    }
+
+    private fun parseSavedAccountsJson(raw: String?): List<SavedAccountInfo>? {
+        if (raw.isNullOrBlank()) return null
         return try {
             val arr = JSONArray(raw)
             buildList {
@@ -601,6 +608,44 @@ class FinanceViewModel(
                 }
             }.sortedByDescending { it.lastUsedAt }
         } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun updateSavedAccountsState(nextList: List<SavedAccountInfo>) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            savedAccounts = nextList
+        } else {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                savedAccounts = nextList
+            }
+        }
+    }
+
+    private fun loadSavedAccounts(): List<SavedAccountInfo> {
+        return synchronized(savedAccountsLock) {
+            val prefsRaw = savedAccountsPrefs?.getString("accounts_json", null)
+            val parsedPrefs = parseSavedAccountsJson(prefsRaw)
+            if (parsedPrefs != null) {
+                return@synchronized parsedPrefs
+            }
+
+            val mirrorRaw = try {
+                savedAccountsMirrorFile()?.takeIf { it.exists() }?.readText(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                null
+            }
+            val parsedMirror = parseSavedAccountsJson(mirrorRaw)
+            if (parsedMirror != null) {
+                try {
+                    if (mirrorRaw != null) {
+                        savedAccountsPrefs?.edit()?.putString("accounts_json", mirrorRaw)?.commit()
+                    }
+                } catch (_: Throwable) {
+                }
+                return@synchronized parsedMirror
+            }
+
             emptyList()
         }
     }
@@ -618,29 +663,122 @@ class FinanceViewModel(
                 }
             )
         }
-        savedAccountsPrefs?.edit()?.putString("accounts_json", arr.toString())?.apply()
+        val jsonStr = arr.toString()
+        synchronized(savedAccountsLock) {
+            try {
+                savedAccountsPrefs?.edit()?.putString("accounts_json", jsonStr)?.commit()
+            } catch (_: Throwable) {
+            }
+            try {
+                val mirror = savedAccountsMirrorFile()
+                if (mirror != null) {
+                    val tmp = File(mirror.parentFile, "${mirror.name}.tmp")
+                    tmp.writeText(jsonStr, Charsets.UTF_8)
+                    if (!tmp.renameTo(mirror)) {
+                        mirror.writeText(jsonStr, Charsets.UTF_8)
+                        tmp.delete()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            list.forEach { acc ->
+                val appName = com.example.MenegerApplication.accountAppNameForEmail(acc.email)
+                if (appName != null) {
+                    com.example.MenegerApplication.registerSavedAccountAppName(appContext, appName)
+                }
+            }
+        }
     }
 
-    fun upsertSavedAccount(user: FirebaseUser) {
-        val updated = SavedAccountInfo(
-            uid = user.uid,
-            email = user.email.orEmpty(),
-            displayName = user.displayName.orEmpty().ifBlank { user.email ?: "Google User" },
-            photoUrl = user.photoUrl?.toString(),
-            lastUsedAt = System.currentTimeMillis()
-        )
-        val nextList = (savedAccounts.filterNot { it.uid == user.uid } + updated)
-            .sortedByDescending { it.lastUsedAt }
-        savedAccounts = nextList
-        persistSavedAccounts(nextList)
+    private fun mergeSavedAccountLists(
+        primary: List<SavedAccountInfo>,
+        secondary: List<SavedAccountInfo>
+    ): List<SavedAccountInfo> {
+        val mergedByUid = LinkedHashMap<String, SavedAccountInfo>()
+        (secondary + primary).forEach { candidate ->
+            val existing = mergedByUid[candidate.uid]
+            if (existing == null) {
+                mergedByUid[candidate.uid] = candidate
+            } else {
+                val newer = if (candidate.lastUsedAt >= existing.lastUsedAt) candidate else existing
+                val older = if (newer === candidate) existing else candidate
+                mergedByUid[candidate.uid] = newer.copy(
+                    email = newer.email.ifBlank { older.email },
+                    displayName = newer.displayName.ifBlank { older.displayName },
+                    photoUrl = newer.photoUrl ?: older.photoUrl
+                )
+            }
+        }
+        return mergedByUid.values.sortedByDescending { it.lastUsedAt }
+    }
+
+    fun upsertSavedAccount(
+        user: FirebaseUser,
+        fallbackEmail: String? = null,
+        preserveExistingTimestampIfPresent: Boolean = false
+    ) {
+        val resolvedEmail = user.email?.takeIf { it.isNotBlank() }
+            ?: user.providerData.firstNotNullOfOrNull { it.email?.takeIf { e -> e.isNotBlank() } }
+            ?: fallbackEmail?.takeIf { it.isNotBlank() }
+            ?: ""
+        val resolvedName = user.displayName?.takeIf { it.isNotBlank() }
+            ?: user.providerData.firstNotNullOfOrNull { it.displayName?.takeIf { n -> n.isNotBlank() } }
+            ?: resolvedEmail.ifBlank { "Google User" }
+        val resolvedPhoto = user.photoUrl?.toString()?.takeIf { it.isNotBlank() }
+            ?: user.providerData.firstNotNullOfOrNull { it.photoUrl?.toString()?.takeIf { p -> p.isNotBlank() } }
+
+        val nextList = synchronized(savedAccountsLock) {
+            val currentMerged = mergeSavedAccountLists(savedAccounts, loadSavedAccounts())
+            val existing = currentMerged.firstOrNull { it.uid == user.uid }
+            val timestamp = if (preserveExistingTimestampIfPresent && existing != null && existing.lastUsedAt > 0L) {
+                existing.lastUsedAt
+            } else {
+                System.currentTimeMillis()
+            }
+            val updated = SavedAccountInfo(
+                uid = user.uid,
+                email = resolvedEmail.ifBlank { existing?.email.orEmpty() },
+                displayName = resolvedName.ifBlank { existing?.displayName.orEmpty().ifBlank { "Google User" } },
+                photoUrl = resolvedPhoto ?: existing?.photoUrl,
+                lastUsedAt = timestamp
+            )
+            val result = (currentMerged.filterNot { it.uid == user.uid } + updated)
+                .sortedByDescending { it.lastUsedAt }
+            persistSavedAccounts(result)
+            result
+        }
+        updateSavedAccountsState(nextList)
+    }
+
+    private fun reconcileSignedInFirebaseApps(activeUid: String?) {
+        val ctx = appContext ?: return
+        try {
+            com.example.MenegerApplication.initFirebase(ctx)
+            val apps = com.google.firebase.FirebaseApp.getApps(ctx)
+            apps.forEach { app ->
+                val user = try {
+                    FirebaseAuth.getInstance(app).currentUser
+                } catch (_: Throwable) {
+                    null
+                }
+                if (user != null && user.uid != activeUid) {
+                    upsertSavedAccount(user, preserveExistingTimestampIfPresent = true)
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     fun removeSavedAccount(uid: String) {
         if (currentUserState?.uid == uid) return
-        val removed = savedAccounts.firstOrNull { it.uid == uid }
-        val nextList = savedAccounts.filterNot { it.uid == uid }
-        savedAccounts = nextList
-        persistSavedAccounts(nextList)
+        val (removed, nextList) = synchronized(savedAccountsLock) {
+            val currentMerged = mergeSavedAccountLists(savedAccounts, loadSavedAccounts())
+            val target = currentMerged.firstOrNull { it.uid == uid }
+            val remaining = currentMerged.filterNot { it.uid == uid }
+            persistSavedAccounts(remaining)
+            target to remaining
+        }
+        updateSavedAccountsState(nextList)
         deleteOfflineSnapshot(uid)
         setPendingPush(uid, false)
         setLastSyncedHash(uid, "")
@@ -751,10 +889,9 @@ class FinanceViewModel(
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                reconcileSignedInFirebaseApps(startupUser?.uid)
                 if (startupUser != null) {
-                    withContext(Dispatchers.Main) {
-                        upsertSavedAccount(startupUser)
-                    }
+                    upsertSavedAccount(startupUser)
                 }
 
                 // Purge old trash first
@@ -3347,6 +3484,7 @@ fun AppHeader(
 
                     viewModel.isAccountSwitchInProgress = true
                     if (prevUser != null) {
+                        viewModel.upsertSavedAccount(prevUser)
                         switchBackup = viewModel.prepareForAccountSwitch(prevUser)
                     }
 
@@ -3359,6 +3497,7 @@ fun AppHeader(
                         if (targetApp != null) {
                             com.example.MenegerApplication.setActiveAccountAppName(context, targetApp.name)
                         }
+                        viewModel.upsertSavedAccount(signedInUser, fallbackEmail = selectedEmail)
                         val isSwitch = prevUser != null && prevUser.uid != signedInUser.uid
                         viewModel.completeAccountSwitch(signedInUser, switchBackup)
                         switchBackup = null

@@ -34,6 +34,7 @@ class MenegerApplication : Application() {
         private const val TAG = "MenegerApp"
         private const val SESSION_PREFS = "meneger_account_session"
         private const val KEY_ACTIVE_APP_NAME = "active_firebase_app_name"
+        private const val KEY_SAVED_APP_NAMES = "saved_firebase_app_names"
         private var instance: MenegerApplication? = null
 
         @Volatile
@@ -53,6 +54,53 @@ class MenegerApplication : Application() {
                 normalized.hashCode().toUInt().toString(16)
             }
             return "acct_$digest"
+        }
+
+        @Synchronized
+        fun getSavedAccountAppNames(context: Context? = null): Set<String> {
+            val ctx = context?.applicationContext ?: instance ?: return emptySet()
+            return try {
+                ctx.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE)
+                    .getStringSet(KEY_SAVED_APP_NAMES, emptySet())
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() && it != FirebaseApp.DEFAULT_APP_NAME }
+                    ?.toSet()
+                    ?: emptySet()
+            } catch (_: Throwable) {
+                emptySet()
+            }
+        }
+
+        @Synchronized
+        fun registerSavedAccountAppName(context: Context? = null, appName: String?) {
+            val normalized = appName?.trim().orEmpty()
+            if (normalized.isEmpty() || normalized == FirebaseApp.DEFAULT_APP_NAME) return
+            val ctx = context?.applicationContext ?: instance ?: return
+            try {
+                val prefs = ctx.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE)
+                val next = (prefs.getStringSet(KEY_SAVED_APP_NAMES, emptySet()) ?: emptySet())
+                    .toMutableSet()
+                if (next.add(normalized)) {
+                    prefs.edit().putStringSet(KEY_SAVED_APP_NAMES, next).commit()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        @Synchronized
+        fun unregisterSavedAccountAppName(context: Context? = null, appName: String?) {
+            val normalized = appName?.trim().orEmpty()
+            if (normalized.isEmpty() || normalized == FirebaseApp.DEFAULT_APP_NAME) return
+            val ctx = context?.applicationContext ?: instance ?: return
+            try {
+                val prefs = ctx.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE)
+                val next = (prefs.getStringSet(KEY_SAVED_APP_NAMES, emptySet()) ?: emptySet())
+                    .toMutableSet()
+                if (next.remove(normalized)) {
+                    prefs.edit().putStringSet(KEY_SAVED_APP_NAMES, next).commit()
+                }
+            } catch (_: Throwable) {
+            }
         }
 
         @Synchronized
@@ -80,7 +128,10 @@ class MenegerApplication : Application() {
                 ctx.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE)
                     .edit()
                     .putString(KEY_ACTIVE_APP_NAME, targetName)
-                    .apply()
+                    .commit()
+                if (targetName != FirebaseApp.DEFAULT_APP_NAME) {
+                    registerSavedAccountAppName(ctx, targetName)
+                }
             } catch (_: Throwable) {
             }
         }
@@ -98,13 +149,17 @@ class MenegerApplication : Application() {
                         Log.i(TAG, "FirebaseApp initialized via google-services config (project=${defaultApp.options.projectId}).")
                     }
                     val activeName = getActiveAccountAppName(appContext)
-                    if (activeName != FirebaseApp.DEFAULT_APP_NAME &&
-                        FirebaseApp.getApps(appContext).none { it.name == activeName }
-                    ) {
-                        try {
-                            FirebaseApp.initializeApp(appContext, defaultApp.options, activeName)
-                        } catch (e: Throwable) {
-                            Log.w(TAG, "Unable to restore named FirebaseApp $activeName: ${e.message}")
+                    val appsToRestore = (getSavedAccountAppNames(appContext) + activeName)
+                        .filter { it.isNotBlank() && it != FirebaseApp.DEFAULT_APP_NAME }
+                        .distinct()
+                    val loadedNames = FirebaseApp.getApps(appContext).map { it.name }.toSet()
+                    appsToRestore.forEach { appName ->
+                        if (appName !in loadedNames) {
+                            try {
+                                FirebaseApp.initializeApp(appContext, defaultApp.options, appName)
+                            } catch (e: Throwable) {
+                                Log.w(TAG, "Unable to restore named FirebaseApp $appName: ${e.message}")
+                            }
                         }
                     }
                     defaultApp
@@ -129,6 +184,7 @@ class MenegerApplication : Application() {
             if (appName.isBlank() || appName == FirebaseApp.DEFAULT_APP_NAME) {
                 return defaultApp
             }
+            registerSavedAccountAppName(ctx, appName)
             return try {
                 FirebaseApp.getApps(ctx).firstOrNull { it.name == appName }
                     ?: FirebaseApp.initializeApp(ctx, defaultApp.options, appName)
@@ -179,8 +235,9 @@ class MenegerApplication : Application() {
         @Synchronized
         fun signOutAccountApp(context: Context? = null, uid: String, email: String?) {
             val ctx = context?.applicationContext ?: instance ?: return
+            val namedApp = accountAppNameForEmail(email)
             val candidateNames = buildList {
-                accountAppNameForEmail(email)?.let { add(it) }
+                namedApp?.let { add(it) }
                 add(FirebaseApp.DEFAULT_APP_NAME)
             }.distinct()
             for (name in candidateNames) {
@@ -196,6 +253,7 @@ class MenegerApplication : Application() {
                     }
                 }
             }
+            unregisterSavedAccountAppName(ctx, namedApp)
         }
 
         fun getFirebaseAppSafe(context: Context? = null): FirebaseApp? {
