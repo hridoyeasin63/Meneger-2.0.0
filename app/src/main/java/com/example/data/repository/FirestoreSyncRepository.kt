@@ -75,8 +75,8 @@ class FirestoreSyncRepository private constructor(
     )
 
     constructor(context: Context) : this(
-        firestoreProvider = { resolveFirestore(context.applicationContext) },
-        authProvider = { resolveAuth(context.applicationContext) }
+        firestoreProvider = lazyProvider { resolveFirestore(context.applicationContext) },
+        authProvider = lazyProvider { resolveAuth(context.applicationContext) }
     )
 
     private val firestore: FirebaseFirestore?
@@ -87,6 +87,11 @@ class FirestoreSyncRepository private constructor(
 
     companion object {
         private const val MAX_JSON_BYTES = 1_048_576
+
+        private fun <T> lazyProvider(initializer: () -> T): () -> T {
+            val lazyValue = lazy(LazyThreadSafetyMode.SYNCHRONIZED, initializer)
+            return { lazyValue.value }
+        }
 
         private fun resolveFirestore(context: Context): FirebaseFirestore? {
             return MenegerApplication.getFirebaseFirestoreSafe(context)

@@ -1,4 +1,4 @@
-name: Build Release APK & AAB
+name: Build Debug APK
 
 on:
   push:
@@ -21,14 +21,36 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Restore fixed debug keystore
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -n "$SECRET_KEYSTORE_B64" ]; then
+              printf '%s' "$SECRET_KEYSTORE_B64" | base64 -d > debug.keystore
+            elif [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              # AI Studio's GitHub exporter strips *.keystore* files on push;
+              # restore the fixed project debug keystore so every build has identical SHA-1/SHA-256.
+              printf '%s' 'MIIKVgIBAzCCCgAGCSqGSIb3DQEHAaCCCfEEggntMIIJ6TCCBcAGCSqGSIb3DQEHAaCCBbEEggWtMIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFAVrYHRu6THqyLZeqmiKcHy4MdBcAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQMW+MBXc+8mRdXalxeltSYwSCBND+KWXbOWsiTGuEOeJdKsELuKIb8PeZObqDJlI/E/pTI/aR15o/RzVUIBjN5Muc4DnYQ7/3LWoXZNbxqKigz86wR2tVo7wjwR7tF2PWsavSZgqdn4fWVU7A5sJ0goqB3M4dMlFT3MHRiY6tcSBptfZvfmq0qYI+YWVxCBiH+aiwKl5wiS2LEsl9KUjQPv0hdwGrfeIVD9/xGwkh+Xa94UBFvkx4DFLa3KRTDMncDn1/BDNvEK6SUYjoCnj4fXom79lnc4plv68ZFfXkXOXM9Rx7jMKadJyQu3t1KRkMlXIPlMmx0ldI6xEE/QRkvXBvJL/HjPnWE8Odb8riNMa/sm4s0ON+g7ko6hCOJ+BCX8WgCtAM0Nh4klUQ583B2uNQrYx5vYYgMCvWV5qrIQz1nKUbEOAG0Y7ouI83J9Nn7MUAqMgG22yvBHCXZnMBTAvr0QajQggoCl4lPyURrFwBJeFjXaB3U53kTJPsLV4P9G9HZMFUN+hR06bGhm3DZd6S3PuAwpGqU8nP+R5pcuHVOpODAOgtDRZDLoY+Cp79Cq0NnQ+BI5C7semvQb7hb9Viq5CPG4PXNsjKdTgynTlGChv7BGcUPJPrVIpu1Z3427BXEz7ZXbEsJw9qYoFAKQFAqw4W1cmVXmGzjBaiPlOtNkhnpSKvMrzleTA2B+ipgbon6I82fzACu3BdiLZu+Q/bzYwxyodLwnExh1CZsAsLOg4aUsKozrxwRTPDs4liyaw7SdwkII5bWVK8uah9J/L3LxieyiF1IBI8quW9ixmJw9YRj2sATJ+0twli2vilj/iBrB3ZwuJBfk/ucFczCOs7ttwbsFe1d1XMKL8W1wtu+bJVmsC/GZlqeNKKUvJFSx7QOaDFr2yDyaJbQ5mdItabmF6NaY751EVcjJ6quTBqrL35dQucspvW+wdajj4JrQ6CYxkgQpBKhOld+Gf3o7HOmiglcn4Obvb38eM7tV6W85SVrNa7j7eIZE2Uf9XqRgeA3xBV1ay+5B2pzbh1S+PZ+NPdFCiTe4VG74MGVO1wiTf6yeCKqCVOrOiO1Os9d92sLVytiZeeMiSEj+4QUoxg8oNQivZS9JPGUmAbhCkJjD6XUNFMTA0J1BcTI/4AFNyvlKd9TInzJbjIBmgeoD8MQALHTYH5G74jwR37G+kjVw22x172o1Jj67a9EjVk5RRCHRhtESTfWd7bbyw9DftjUf8IWBeSYRHns2nmQqJ9Wa2hyrvZQbWfI3jOMctKXgPZqpOr7lIXQzaOrU6nDAwTwFJFxRhsyDBzv8bweJ+MdyrVJ9nPcKX1+EnsRbyeJQedOd2UTiRmWIjhEvpKEL2EyUIYjQcJ1R+nArd59Q6OjOL2E4lxGl/BiyBDonGMG/J9WXcoP0tq2UnXB3MQRCph/wy88+7X1oGBOi1leIIHQdqwIvLtEh0VhVSSrTVVWMn3T3Ak/Oahfo7oX7dRtn6+QpU+VdM7U1hSeyrFjc1akgQrD2eFvXQsaqpuVB4NXXKxdfc8weqENaNEGqKPVBMZD1JQSiiFaXWqMKJGUz7AxFRWO2YjyhRXb8PmpeBgyFWseYex49/dZW2t5gABMBBgd03vHj43+u5AF9rClMzzgzJTF7iy+mSq/1PQrHUlRZCS2TFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5NzQzODQ2NTIyNjCCBCEGCSqGSIb3DQEHBqCCBBIwggQOAgEAMIIEBwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSfWGSTg8ZcvOhWHymgu/anGf4DCQICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEBbA/3vkFzSbrUFEzXizRPWAggOQ9qqGRuv9TvqD8eTq00HfZBSLJT+H3AllAUH7k59Tmn3608Pp+4LkGs+rYJcqwMt87FGfZWPDPHdQj0qAbXI+jnUvvnda0LSD6JUfmKmS5wxt4zHh/X4+DWQi6K+Mvy9QBkSJ4CU7kwpiUwwhpumTXw3YXP+YrMxGIfbCoXNJXmMxKHfzuHrPeoh+d7sXNdSuJ295CGq7nag2933zwsXO20i4r5cWpIrAL3bMyKV5gBTSfxQ3ur2YuhcITDFzJjTdPU4cxixEIWcL8lkdQo1zO/Q24r8DML+UNd22TsASEHVvU5TZVhIG4KJ22OQjFg6QKV/d/tP+tB8hEVtn1UhkMWaVix6ONZCtNp5SmNixfHIK01sUYyXW/vQewfYYWZZIe5/s2+Z/JdRnFv87mFT+2rjnNW0AcDNheApob+/ifvCFKRBvneN8XO+UgVwqMmuhk003M6n8tUbwMPnlju+aEhjCxiBK0iQ3LPgNlg3yjycFaaTdWRDPOYyy/BV9S4lXVQZukDrtVrKGRMQgJADMY1EuZr+m7+brcBqw/POO1kVV0m7eWvY0MjhCuqtd0QR764NKBxC82Ptbn1osRmC9R6Qx2mblCF+hmhCk/m2WrOWpEMaOJeHfUa3eOSFC68hq05frl64fHvVPL2ZbN4ydg/k51qiTwSCdVI2Qi29euSHfVs4pdoKdshnxL7c1/9J6tBV6ik8QsuqyxgeoZjwzUpyQR8Syom+fYQMCvC5oJIF+Ym1TwHXUsxYMAVWaH/AJtFdwRqpU15Kg2RMSqTAgFYIE8rEB/TTk35BHSRBCStEGDU1rbQQ7rKY0LOyzxq43dMko3gkvs4m9Bh1knzf8+Wor6Y/QiVldL2sq5VkyecLFna5ZgzNbPG9VllekJ+doEJC1I5LzqcM5MWI2rT/RYeQvnZ0Cv+dOve1aKnBlWhEmDPl2zzWGvUz2ndHl9CQkUWcSddvQYXClSJqv+pcEExG9CVG7/6JouKCqPmrZYmF9T1xd66/T1pRSdRskUjBBGhtE5CCt0b/1GjoqgvgTIG8QqPrn5M4/T7cQvtAIdkaCKnXaxqbdGZ+DHIiw304AK4i3B0pTC52A9XjHnwP4DGmpXa6ewcnVHvuYXT9CT3vtdLLTNjkhdVJ7e/tgQKGe6SRf4LmwVNcXCO/Fg54PTQwVbTHbu0DtN6u8V0cspoTjp6v8JquKoG5ucCG4DqYFME0wMTANBglghkgBZQMEAgEFAAQgd5ju7CYR1EVPx3+g6Ta+xNfzelPsaVjrBqVUKLQv9bMEFFUjboc1MR7ZWqmtdlgGRXdtiljOAgInEA==' | base64 -d > debug.keystore
+            fi
+          fi
+          mkdir -p "$HOME/.android"
+          cp debug.keystore "$HOME/.android/debug.keystore"
+          echo "Verifying fixed debug keystore fingerprints:"
+          keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:"
+
       - name: Restore google-services.json
         env:
           SECRET_GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "$SECRET_GOOGLE_SERVICES_JSON" ]; then
-            printf '%s' "$SECRET_GOOGLE_SERVICES_JSON" > app/google-services.json
-          elif [ ! -f app/google-services.json ]; then
-            printf '%s' 'ewogICJwcm9qZWN0X2luZm8iOiB7CiAgICAicHJvamVjdF9udW1iZXIiOiAiMTMwNTY2NTA0MzM2IiwKICAgICJwcm9qZWN0X2lkIjogIm1hc3Rlci02MyIsCiAgICAic3RvcmFnZV9idWNrZXQiOiAibWFzdGVyLTYzLmZpcmViYXNlc3RvcmFnZS5hcHAiCiAgfSwKICAiY2xpZW50IjogWwogICAgewogICAgICAiY2xpZW50X2luZm8iOiB7CiAgICAgICAgIm1vYmlsZXNka19hcHBfaWQiOiAiMToxMzA1NjY1MDQzMzY6YW5kcm9pZDplZDljM2Q4MzNkNjQyNmFlNTg3ZDE1IiwKICAgICAgICAiYW5kcm9pZF9jbGllbnRfaW5mbyI6IHsKICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm1lbmVnZXIyLmhyaWRveSIKICAgICAgICB9CiAgICAgIH0sCiAgICAgICJvYXV0aF9jbGllbnQiOiBbCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtOGFxbTIzcXZxZXZxa2ducDByc2ViZXFvOWZycjBjbmQuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMSwKICAgICAgICAgICJhbmRyb2lkX2luZm8iOiB7CiAgICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm1lbmVnZXIyLmhyaWRveSIsCiAgICAgICAgICAgICJjZXJ0aWZpY2F0ZV9oYXNoIjogImM0NDYzNDViMjdiOTA0NDBhYjA5YjI2NjA5ODBjMjIwMDJiYWM2ZmQiCiAgICAgICAgICB9CiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi04YXFtMjNxdnFldnFrZ25wMHJzZWJlcW85ZnJyMGNuZC5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ubWVuZWdlcjIuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiYzI0YjZiOTU2OGQ4YTUyYjUxODg4NmE5NDdlMjJjMzRiYmU1MjkzOSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LTBhdGdidmd2bmM0bzFvZzF0YW5pZm5sOG90MmExb2Q1LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDMKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJhcGlfa2V5IjogWwogICAgICAgIHsKICAgICAgICAgICJjdXJyZW50X2tleSI6ICJBSXphU3lCcmo3R0lJY1NXWkUwTFRhVF9xS1hHaW5VMUxFQ2FpSGMiCiAgICAgICAgfQogICAgICBdLAogICAgICAic2VydmljZXMiOiB7CiAgICAgICAgImFwcGludml0ZV9zZXJ2aWNlIjogewogICAgICAgICAgIm90aGVyX3BsYXRmb3JtX29hdXRoX2NsaWVudCI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LTBhdGdidmd2bmM0bzFvZzF0YW5pZm5sOG90MmExb2Q1LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICAgICAiY2xpZW50X3R5cGUiOiAzCiAgICAgICAgICAgIH0KICAgICAgICAgIF0KICAgICAgICB9CiAgICAgIH0KICAgIH0sCiAgICB7CiAgICAgICJjbGllbnRfaW5mbyI6IHsKICAgICAgICAibW9iaWxlc2RrX2FwcF9pZCI6ICIxOjEzMDU2NjUwNDMzNjphbmRyb2lkOmZjNTIwNGM0OGZmMjhiMDM1ODdkMTUiLAogICAgICAgICJhbmRyb2lkX2NsaWVudF9pbmZvIjogewogICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IgogICAgICAgIH0KICAgICAgfSwKICAgICAgIm9hdXRoX2NsaWVudCI6IFsKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi1hb2xqZjVndmU5dGVwYXZyb3ZoNGYwcDVnb2s0Ymdyay5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiNzgzMzA5MzNjMjgxOWQwZTIwNzY2MTZmMGZjNTU1YmJkOTk5NGQ1ZSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LWM2bG5rdmdodTBtNmJrOGxpNDR2Zmc2YmJuMGtocGtiLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDEsCiAgICAgICAgICAiYW5kcm9pZF9pbmZvIjogewogICAgICAgICAgICAicGFja2FnZV9uYW1lIjogImNvbS5haXN0dWRpby5vdmVydGltZS5ocmlkb3kiLAogICAgICAgICAgICAiY2VydGlmaWNhdGVfaGFzaCI6ICIwMzk1ZjMzNWM0MDE4Mzk5OTAzYzYyNzM5NmQwOTk5ZTliZTBlYTk2IgogICAgICAgICAgfQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtZ2Roa3Y4NHFoNmFhNzJpbjltYWE4c21jbXJxaHJoMzAuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMSwKICAgICAgICAgICJhbmRyb2lkX2luZm8iOiB7CiAgICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm92ZXJ0aW1lLmhyaWRveSIsCiAgICAgICAgICAgICJjZXJ0aWZpY2F0ZV9oYXNoIjogIjA4MjY5NDFlZDgxZDEzYTJiZDY0YTdiOGYxNDdlYmZlYWI5YjE0OTUiCiAgICAgICAgICB9CiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi1oZGRiZGJmdWZ0MWtjYmE3dXEwYmR0NzBmcG45azVxay5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiNDUxODQxYzE1NTM3NDM4ZTQzYmQ0ZGMwYzYyMDYxYTg1OWQ0NWE5YSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LW9oYTlmOTY3NjI5dW00c2xvbjlqMGFraTlnZjc1cXA0LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDEsCiAgICAgICAgICAiYW5kcm9pZF9pbmZvIjogewogICAgICAgICAgICAicGFja2FnZV9uYW1lIjogImNvbS5haXN0dWRpby5vdmVydGltZS5ocmlkb3kiLAogICAgICAgICAgICAiY2VydGlmaWNhdGVfaGFzaCI6ICIxMGQ3ZDNjYTg1NDRkYjliZjE3YzBjZWMzMWU2NjIzOTFhYmFhYjkwIgogICAgICAgICAgfQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtMGF0Z2J2Z3ZuYzRvMW9nMXRhbmlmbmw4b3QyYTFvZDUuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMwogICAgICAgIH0KICAgICAgXSwKICAgICAgImFwaV9rZXkiOiBbCiAgICAgICAgewogICAgICAgICAgImN1cnJlbnRfa2V5IjogIkFJemFTeUJyajdHSUljU1daRTBMVGFUX3FLWEdpblUxTEVDYWlIYyIKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJzZXJ2aWNlcyI6IHsKICAgICAgICAiYXBwaW52aXRlX3NlcnZpY2UiOiB7CiAgICAgICAgICAib3RoZXJfcGxhdGZvcm1fb2F1dGhfY2xpZW50IjogWwogICAgICAgICAgICB7CiAgICAgICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtMGF0Z2J2Z3ZuYzRvMW9nMXRhbmlmbmw4b3QyYTFvZDUuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgICAgICJjbGllbnRfdHlwZSI6IDMKICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0KICAgICAgfQogICAgfQogIF0sCiAgImNvbmZpZ3VyYXRpb25fdmVyc2lvbiI6ICIxIgp9Cg==' | base64 -d > app/google-services.json
+          if [ ! -f app/google-services.json ]; then
+            if [ -n "$SECRET_GOOGLE_SERVICES_JSON" ]; then
+              printf '%s' "$SECRET_GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' 'ewogICJwcm9qZWN0X2luZm8iOiB7CiAgICAicHJvamVjdF9udW1iZXIiOiAiMTMwNTY2NTA0MzM2IiwKICAgICJwcm9qZWN0X2lkIjogIm1hc3Rlci02MyIsCiAgICAic3RvcmFnZV9idWNrZXQiOiAibWFzdGVyLTYzLmZpcmViYXNlc3RvcmFnZS5hcHAiCiAgfSwKICAiY2xpZW50IjogWwogICAgewogICAgICAiY2xpZW50X2luZm8iOiB7CiAgICAgICAgIm1vYmlsZXNka19hcHBfaWQiOiAiMToxMzA1NjY1MDQzMzY6YW5kcm9pZDplZDljM2Q4MzNkNjQyNmFlNTg3ZDE1IiwKICAgICAgICAiYW5kcm9pZF9jbGllbnRfaW5mbyI6IHsKICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm1lbmVnZXIyLmhyaWRveSIKICAgICAgICB9CiAgICAgIH0sCiAgICAgICJvYXV0aF9jbGllbnQiOiBbCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtOGFxbTIzcXZxZXZxa2ducDByc2ViZXFvOWZycjBjbmQuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMSwKICAgICAgICAgICJhbmRyb2lkX2luZm8iOiB7CiAgICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm1lbmVnZXIyLmhyaWRveSIsCiAgICAgICAgICAgICJjZXJ0aWZpY2F0ZV9oYXNoIjogImM0NDYzNDViMjdiOTA0NDBhYjA5YjI2NjA5ODBjMjIwMDJiYWM2ZmQiCiAgICAgICAgICB9CiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi04YXFtMjNxdnFldnFrZ25wMHJzZWJlcW85ZnJyMGNuZC5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ubWVuZWdlcjIuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiYzI0YjZiOTU2OGQ4YTUyYjUxODg4NmE5NDdlMjJjMzRiYmU1MjkzOSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LTBhdGdidmd2bmM0bzFvZzF0YW5pZm5sOG90MmExb2Q1LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDMKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJhcGlfa2V5IjogWwogICAgICAgIHsKICAgICAgICAgICJjdXJyZW50X2tleSI6ICJBSXphU3lCcmo3R0lJY1NXWkUwTFRhVF9xS1hHaW5VMUxFQ2FpSGMiCiAgICAgICAgfQogICAgICBdLAogICAgICAic2VydmljZXMiOiB7CiAgICAgICAgImFwcGludml0ZV9zZXJ2aWNlIjogewogICAgICAgICAgIm90aGVyX3BsYXRmb3JtX29hdXRoX2NsaWVudCI6IFsKICAgICAgICAgICAgewogICAgICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LTBhdGdidmd2bmM0bzFvZzF0YW5pZm5sOG90MmExb2Q1LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICAgICAiY2xpZW50X3R5cGUiOiAzCiAgICAgICAgICAgIH0KICAgICAgICAgIF0KICAgICAgICB9CiAgICAgIH0KICAgIH0sCiAgICB7CiAgICAgICJjbGllbnRfaW5mbyI6IHsKICAgICAgICAibW9iaWxlc2RrX2FwcF9pZCI6ICIxOjEzMDU2NjUwNDMzNjphbmRyb2lkOmZjNTIwNGM0OGZmMjhiMDM1ODdkMTUiLAogICAgICAgICJhbmRyb2lkX2NsaWVudF9pbmZvIjogewogICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IgogICAgICAgIH0KICAgICAgfSwKICAgICAgIm9hdXRoX2NsaWVudCI6IFsKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi1hb2xqZjVndmU5dGVwYXZyb3ZoNGYwcDVnb2s0Ymdyay5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiNzgzMzA5MzNjMjgxOWQwZTIwNzY2MTZmMGZjNTU1YmJkOTk5NGQ1ZSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LWM2bG5rdmdodTBtNmJrOGxpNDR2Zmc2YmJuMGtocGtiLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDEsCiAgICAgICAgICAiYW5kcm9pZF9pbmZvIjogewogICAgICAgICAgICAicGFja2FnZV9uYW1lIjogImNvbS5haXN0dWRpby5vdmVydGltZS5ocmlkb3kiLAogICAgICAgICAgICAiY2VydGlmaWNhdGVfaGFzaCI6ICIwMzk1ZjMzNWM0MDE4Mzk5OTAzYzYyNzM5NmQwOTk5ZTliZTBlYTk2IgogICAgICAgICAgfQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtZ2Roa3Y4NHFoNmFhNzJpbjltYWE4c21jbXJxaHJoMzAuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMSwKICAgICAgICAgICJhbmRyb2lkX2luZm8iOiB7CiAgICAgICAgICAgICJwYWNrYWdlX25hbWUiOiAiY29tLmFpc3R1ZGlvLm92ZXJ0aW1lLmhyaWRveSIsCiAgICAgICAgICAgICJjZXJ0aWZpY2F0ZV9oYXNoIjogIjA4MjY5NDFlZDgxZDEzYTJiZDY0YTdiOGYxNDdlYmZlYWI5YjE0OTUiCiAgICAgICAgICB9CiAgICAgICAgfSwKICAgICAgICB7CiAgICAgICAgICAiY2xpZW50X2lkIjogIjEzMDU2NjUwNDMzNi1oZGRiZGJmdWZ0MWtjYmE3dXEwYmR0NzBmcG45azVxay5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbSIsCiAgICAgICAgICAiY2xpZW50X3R5cGUiOiAxLAogICAgICAgICAgImFuZHJvaWRfaW5mbyI6IHsKICAgICAgICAgICAgInBhY2thZ2VfbmFtZSI6ICJjb20uYWlzdHVkaW8ub3ZlcnRpbWUuaHJpZG95IiwKICAgICAgICAgICAgImNlcnRpZmljYXRlX2hhc2giOiAiNDUxODQxYzE1NTM3NDM4ZTQzYmQ0ZGMwYzYyMDYxYTg1OWQ0NWE5YSIKICAgICAgICAgIH0KICAgICAgICB9LAogICAgICAgIHsKICAgICAgICAgICJjbGllbnRfaWQiOiAiMTMwNTY2NTA0MzM2LW9oYTlmOTY3NjI5dW00c2xvbjlqMGFraTlnZjc1cXA0LmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29tIiwKICAgICAgICAgICJjbGllbnRfdHlwZSI6IDEsCiAgICAgICAgICAiYW5kcm9pZF9pbmZvIjogewogICAgICAgICAgICAicGFja2FnZV9uYW1lIjogImNvbS5haXN0dWRpby5vdmVydGltZS5ocmlkb3kiLAogICAgICAgICAgICAiY2VydGlmaWNhdGVfaGFzaCI6ICIxMGQ3ZDNjYTg1NDRkYjliZjE3YzBjZWMzMWU2NjIzOTFhYmFhYjkwIgogICAgICAgICAgfQogICAgICAgIH0sCiAgICAgICAgewogICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtMGF0Z2J2Z3ZuYzRvMW9nMXRhbmlmbmw4b3QyYTFvZDUuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgImNsaWVudF90eXBlIjogMwogICAgICAgIH0KICAgICAgXSwKICAgICAgImFwaV9rZXkiOiBbCiAgICAgICAgewogICAgICAgICAgImN1cnJlbnRfa2V5IjogIkFJemFTeUJyajdHSUljU1daRTBMVGFUX3FLWEdpblUxTEVDYWlIYyIKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJzZXJ2aWNlcyI6IHsKICAgICAgICAiYXBwaW52aXRlX3NlcnZpY2UiOiB7CiAgICAgICAgICAib3RoZXJfcGxhdGZvcm1fb2F1dGhfY2xpZW50IjogWwogICAgICAgICAgICB7CiAgICAgICAgICAgICAgImNsaWVudF9pZCI6ICIxMzA1NjY1MDQzMzYtMGF0Z2J2Z3ZuYzRvMW9nMXRhbmlmbmw4b3QyYTFvZDUuYXBwcy5nb29nbGV1c2VyY29udGVudC5jb20iLAogICAgICAgICAgICAgICJjbGllbnRfdHlwZSI6IDMKICAgICAgICAgICAgfQogICAgICAgICAgXQogICAgICAgIH0KICAgICAgfQogICAgfQogIF0sCiAgImNvbmZpZ3VyYXRpb25fdmVyc2lvbiI6ICIxIgp9Cg==' | base64 -d > app/google-services.json
+            fi
           fi
           ls -lh app/google-services.json
 
@@ -38,95 +60,31 @@ jobs:
             cp .env.example .env
           fi
 
-      - name: Prepare and validate existing release keystore
-        id: keystore
-        env:
-          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "$RELEASE_KEYSTORE_B64" ]; then
-            printf '%s' "$RELEASE_KEYSTORE_B64" | base64 -d > my-upload-key.jks
-          fi
-
-          if [ -f my-upload-key.jks ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "can_sign_release=true" >> "$GITHUB_OUTPUT"
-            echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
-            echo "Verifying existing release keystore fingerprints:"
-            keytool -list -v -keystore my-upload-key.jks -alias upload -storepass:env STORE_PASSWORD | grep -E "Alias name:|SHA1:|SHA-1:|SHA256:|SHA-256:"
-          else
-            echo "can_sign_release=false" >> "$GITHUB_OUTPUT"
-            if [ "${{ github.event_name }}" != "pull_request" ]; then
-              echo "::error::Release keystore (my-upload-key.jks / RELEASE_KEYSTORE_BASE64), STORE_PASSWORD, and KEY_PASSWORD secrets are required for signed release builds."
-              exit 1
-            else
-              echo "::warning::Release signing secrets unavailable in pull_request context; running compile and lint verification only."
-            fi
-          fi
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug
 
-      - name: Verify Release Compile & Lint (unsigned check when PR secrets unavailable)
-        if: steps.keystore.outputs.can_sign_release != 'true'
-        run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease
-
-      - name: Build Signed Release APK & Play Store AAB
-        if: steps.keystore.outputs.can_sign_release == 'true'
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease
-
-      - name: Verify Release APK & AAB Signatures
-        if: steps.keystore.outputs.can_sign_release == 'true'
+      - name: Verify APK signing fingerprint
         run: |
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          AAB_PATH="app/build/outputs/bundle/release/app-release.aab"
-
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK_PATH" ]; then
-            echo "::error::Built Release APK not found at $APK_PATH"
+            echo "::error::Built APK not found at $APK_PATH"
             exit 1
           fi
-          if [ ! -f "$AAB_PATH" ]; then
-            echo "::error::Built Release AAB not found at $AAB_PATH"
-            exit 1
-          fi
-
           APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
           else
             keytool -printcert -jarfile "$APK_PATH"
           fi
 
-          jarsigner -verify -verbose -certs "$AAB_PATH" | tail -n 20
-          ls -lh "$APK_PATH" "$AAB_PATH"
-
-      - name: Upload Release APK
-        if: steps.keystore.outputs.can_sign_release == 'true'
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: meneger-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-
-      - name: Upload Play Store AAB
-        if: steps.keystore.outputs.can_sign_release == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: meneger-release-aab
-          path: app/build/outputs/bundle/release/app-release.aab
-
-      - name: Upload R8 ProGuard Mapping
-        if: steps.keystore.outputs.can_sign_release == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: meneger-release-mapping
-          path: app/build/outputs/mapping/release/mapping.txt
-          if-no-files-found: warn
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk

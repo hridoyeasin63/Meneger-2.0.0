@@ -13,6 +13,18 @@ class ExpenseRepository(
     val allCategories: Flow<List<CategoryEntity>> = categoryDao.getAllCategories()
     val allExpenses: Flow<List<ExpenseEntity>> = expenseDao.getAllExpenses()
 
+    fun getExpensesByCategoryId(categoryId: Long): Flow<List<ExpenseEntity>> {
+        return expenseDao.getExpensesByCategoryId(categoryId)
+    }
+
+    fun searchExpenses(query: String): Flow<List<ExpenseEntity>> {
+        return expenseDao.searchExpensesByDescription(query)
+    }
+
+    suspend fun getCategoryByName(name: String): CategoryEntity? {
+        return categoryDao.getCategoryByName(name.trim())
+    }
+
     suspend fun insertCategory(name: String, budget: Double): Result<Long> {
         val trimmedName = name.trim()
         if (trimmedName.isEmpty()) {
@@ -82,5 +94,18 @@ class ExpenseRepository(
 
     suspend fun deleteExpense(expense: ExpenseEntity) {
         expenseDao.deleteExpense(expense)
+    }
+
+    suspend fun resetAllData() {
+        expenseDao.deleteAllExpenses()
+        categoryDao.deleteAllCategories()
+    }
+
+    suspend fun restoreDatabase(categories: List<CategoryEntity>, expenses: List<ExpenseEntity>) {
+        expenseDao.deleteAllExpenses()
+        categoryDao.deleteAllCategories()
+        
+        categoryDao.insertCategories(categories)
+        expenseDao.insertExpenses(expenses)
     }
 }

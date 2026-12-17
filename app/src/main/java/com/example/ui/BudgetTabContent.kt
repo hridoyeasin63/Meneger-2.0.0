@@ -7,11 +7,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.screens.CategoryScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.theme.AdvancedExpenseTrackerTheme
@@ -22,8 +22,8 @@ fun BudgetTabContent(
     viewModel: ExpenseViewModel,
     modifier: Modifier = Modifier
 ) {
-    val userPrefs by viewModel.userPreferences.collectAsStateWithLifecycle()
-    val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val userPrefs by viewModel.userPreferences.collectAsState()
+    val snackbarMessage by viewModel.snackbarMessage.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var showCategoryScreen by remember { mutableStateOf(false) }
 

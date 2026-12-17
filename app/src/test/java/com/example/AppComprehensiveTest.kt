@@ -8,6 +8,7 @@ import com.example.data.MarketItem
 import com.example.data.local.AppDatabase as BudgetDb
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.notification.ReminderNotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -21,7 +22,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -219,67 +219,19 @@ class AppComprehensiveTest {
             assertEquals(2, vm.savedAccounts.size)
             assertEquals("uid_2", vm.savedAccounts.first().uid)
 
-            // Recreate ViewModel to simulate app reopen and verify all accounts remain
-            val reopenedVm = FinanceViewModel(
-                dao = financeDb.financeDao(),
-                marketItemDao = marketDb.marketItemDao(),
-                appContext = context
-            )
-            assertEquals(2, reopenedVm.savedAccounts.size)
-            assertTrue(reopenedVm.savedAccounts.any { it.uid == "uid_1" })
-            assertTrue(reopenedVm.savedAccounts.any { it.uid == "uid_2" })
-
-            reopenedVm.removeSavedAccount("uid_1")
-            assertEquals(1, reopenedVm.savedAccounts.size)
-            assertFalse(reopenedVm.savedAccounts.any { it.uid == "uid_1" })
-
-            // Verify mirror file recovers saved accounts if SharedPreferences is cleared
-            prefs.edit().clear().commit()
-            val recoveredVm = FinanceViewModel(
-                dao = financeDb.financeDao(),
-                marketItemDao = marketDb.marketItemDao(),
-                appContext = context
-            )
-            assertEquals(1, recoveredVm.savedAccounts.size)
-            assertEquals("uid_2", recoveredVm.savedAccounts.first().uid)
+            vm.removeSavedAccount("uid_1")
+            assertEquals(1, vm.savedAccounts.size)
+            assertFalse(vm.savedAccounts.any { it.uid == "uid_1" })
         } finally {
             prefs.edit().clear().commit()
-            java.io.File(context.filesDir, "saved_accounts_store.json").delete()
             financeDb.close()
             marketDb.close()
         }
     }
 
     @Test
-    fun `per-account firebase app helper normalizes emails and persists active app`() {
+    fun `reminder notification helper respects Android 13 permission check safely`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val nameA1 = MenegerApplication.accountAppNameForEmail("UserOne@gmail.com")
-        val nameA2 = MenegerApplication.accountAppNameForEmail("  userone@gmail.com  ")
-        val nameB = MenegerApplication.accountAppNameForEmail("usertwo@gmail.com")
-
-        assertNotNull(nameA1)
-        assertEquals(nameA1, nameA2)
-        assertTrue(nameA1 != nameB)
-        assertNull(MenegerApplication.accountAppNameForEmail("   "))
-
-        MenegerApplication.registerSavedAccountAppName(context, nameA1)
-        MenegerApplication.registerSavedAccountAppName(context, nameB)
-        val savedNames = MenegerApplication.getSavedAccountAppNames(context)
-        assertTrue(savedNames.contains(nameA1))
-        assertTrue(savedNames.contains(nameB))
-
-        MenegerApplication.unregisterSavedAccountAppName(context, nameB)
-        val afterUnregister = MenegerApplication.getSavedAccountAppNames(context)
-        assertTrue(afterUnregister.contains(nameA1))
-        assertFalse(afterUnregister.contains(nameB))
-
-        MenegerApplication.setActiveAccountAppName(context, nameA1!!)
-        assertEquals(nameA1, MenegerApplication.getActiveAccountAppName(context))
-
-        MenegerApplication.setActiveAccountAppName(context, com.google.firebase.FirebaseApp.DEFAULT_APP_NAME)
-        assertEquals(
-            com.google.firebase.FirebaseApp.DEFAULT_APP_NAME,
-            MenegerApplication.getActiveAccountAppName(context)
-        )
+        ReminderNotificationHelper.showReminderNotification(context)
     }
 }

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.ExpenseEntity
+import com.example.data.model.BackupData
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.ExpenseRepository
@@ -24,21 +25,43 @@ class ExpenseViewModel(
     val userPreferences: StateFlow<UserPreferences> = preferencesRepository.userPreferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
-    // Filtered Expenses according to selected category filter
+    // Filtered Expenses according to selected category filter and search query
     val filteredExpenses: StateFlow<List<ExpenseEntity>> = combine(
         allExpenses,
-        userPreferences
-    ) { expensesList, prefs ->
+        categories,
+        userPreferences,
+        searchQuery
+    ) { expensesList, categoriesList, prefs, query ->
+        var list = expensesList
+
+        // Category filter
         val selectedCatId = prefs.selectedCategoryFilter
         if (selectedCatId != -1L) {
-            expensesList.filter { it.categoryId == selectedCatId }
-        } else {
-            expensesList
+            list = list.filter { it.categoryId == selectedCatId }
         }
+
+        // Search query
+        if (query.trim().isNotEmpty()) {
+            val q = query.trim().lowercase()
+            val categoryNameMap = categoriesList.associate { it.id to it.name.lowercase() }
+            list = list.filter { exp ->
+                exp.description.lowercase().contains(q) ||
+                        (categoryNameMap[exp.categoryId]?.contains(q) == true)
+            }
+        }
+
+        list
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
 
     fun setSelectedCategoryFilter(categoryId: Long) {
         viewModelScope.launch {
@@ -156,7 +179,79 @@ class ExpenseViewModel(
         }
     }
 
+    fun updateDarkMode(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.updateDarkMode(enabled)
+        }
+    }
+
+    fun updateCurrencySymbol(symbol: String) {
+        viewModelScope.launch {
+            preferencesRepository.updateCurrencySymbol(symbol)
+        }
+    }
+
+    fun updateDailyReminder(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.updateDailyReminder(enabled)
+            if (enabled) {
+                _snackbarMessage.value = "Daily reminder enabled"
+            } else {
+                _snackbarMessage.value = "Daily reminder disabled"
+            }
+        }
+    }
+
+    fun resetAllData() {
+        viewModelScope.launch {
+            repository.resetAllData()
+            preferencesRepository.clearAllPreferences()
+            _snackbarMessage.value = "All data reset successfully"
+        }
+    }
+
+    fun createBackupJson(): String {
+        val cats = categories.value
+        val exps = allExpenses.value
+        val prefs = userPreferences.value
+        val backup = BackupData(
+            categories = cats,
+            expenses = exps,
+            selectedCategoryFilter = prefs.selectedCategoryFilter,
+            currencySymbol = prefs.currencySymbol,
+            isDarkMode = prefs.isDarkMode
+        )
+        return backup.toJson()
+    }
+
+    fun restoreFromJson(jsonStr: String, onSuccess: () -> Unit = {}, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            try {
+                val backup = BackupData.parseJson(jsonStr)
+                if (backup.categories.isEmpty() && backup.expenses.isEmpty()) {
+                    onError("No valid data found in backup file")
+                    return@launch
+                }
+                repository.restoreDatabase(backup.categories, backup.expenses)
+                preferencesRepository.updateCurrencySymbol(backup.currencySymbol)
+                preferencesRepository.updateDarkMode(backup.isDarkMode)
+                preferencesRepository.updateSelectedCategoryFilter(backup.selectedCategoryFilter)
+
+                _snackbarMessage.value = "Data restored successfully"
+                onSuccess()
+            } catch (e: Exception) {
+                val msg = "Restore failed: ${e.localizedMessage ?: "Invalid JSON file"}"
+                _snackbarMessage.value = msg
+                onError(msg)
+            }
+        }
+    }
+
     fun clearSnackbar() {
         _snackbarMessage.value = null
+    }
+
+    fun showSnackbar(message: String) {
+        _snackbarMessage.value = message
     }
 }
