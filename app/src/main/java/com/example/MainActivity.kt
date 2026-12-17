@@ -168,6 +168,12 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertProfile(profile: ProfileEntity)
 
+    @Query("UPDATE profile SET openingBalance = :openingBalance, monthlySalary = :monthlySalary WHERE id = 1")
+    suspend fun updateProfileAmounts(openingBalance: Double, monthlySalary: Double): Int
+
+    @Query("UPDATE profile SET isSalaryIncluded = :included WHERE id = 1")
+    suspend fun updateProfileSalaryInclusion(included: Boolean): Int
+
     @Query("SELECT * FROM transactions ORDER BY dateTime DESC")
     fun getAllTransactionsFlow(): Flow<List<TransactionEntity>>
 
@@ -2254,16 +2260,22 @@ class FinanceViewModel(
         val op = openingBalanceInput.toDoubleOrNull() ?: 0.0
         val sal = monthlySalaryInput.toDoubleOrNull() ?: 0.0
         viewModelScope.launch {
-            val current = dao.getProfile() ?: ProfileEntity()
-            dao.insertProfile(current.copy(openingBalance = op, monthlySalary = sal))
+            val updated = dao.updateProfileAmounts(op, sal)
+            if (updated == 0) {
+                val current = dao.getProfile() ?: ProfileEntity()
+                dao.insertProfile(current.copy(openingBalance = op, monthlySalary = sal))
+            }
             pushDataToCloud()
         }
     }
 
     fun toggleSalaryInclusion(included: Boolean) {
         viewModelScope.launch {
-            val current = dao.getProfile() ?: ProfileEntity()
-            dao.insertProfile(current.copy(isSalaryIncluded = included))
+            val updated = dao.updateProfileSalaryInclusion(included)
+            if (updated == 0) {
+                val current = dao.getProfile() ?: ProfileEntity()
+                dao.insertProfile(current.copy(isSalaryIncluded = included))
+            }
             pushDataToCloud()
         }
     }
@@ -3266,6 +3278,7 @@ fun ModernCredentialRow(label: String, value: String, context: Context, tag: Str
         border = BorderStroke(1.dp, if (copied) Color(0xFF16A34A).copy(alpha = 0.6f) else Color(0xFFE2E8F0)),
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
             .clickable { copyAction() }
     ) {
         Row(
@@ -4606,7 +4619,11 @@ fun AppHeader(
 
                                             DrawerActionTile(
                                                 title = "Firebase & App Info",
-                                                subtitle = if (showCredentials) "Tap to hide details" else "SHA-1, SHA-256, Package Name",
+                                                subtitle = if (showCredentials) {
+                                                    "Tap to hide details"
+                                                } else {
+                                                    "v${BuildConfig.VERSION_NAME} • Package, Build, Signing & Firebase"
+                                                },
                                                 icon = Icons.Default.Key,
                                                 iconTint = Color(0xFFD97706),
                                                 iconBgColor = Color(0xFFFEF3C7)
@@ -4628,6 +4645,7 @@ fun AppHeader(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(top = 10.dp)
+                                                .testTag("drawer_app_info_card")
                                         ) {
                                             Column(
                                                 modifier = Modifier
@@ -4653,33 +4671,71 @@ fun AppHeader(
                                                     )
                                                 }
 
+                                                val appDisplayName = context.getString(R.string.app_name)
                                                 val packageName = context.packageName
-                                                val sha1 = remember { getCertificateFingerprint(context, "SHA-1") }
-                                                val sha256 = remember { getCertificateFingerprint(context, "SHA-256") }
-
-                                                ModernCredentialRow(
-                                                    label = "Package Name",
-                                                    value = packageName,
-                                                    context = context
-                                                )
-                                                ModernCredentialRow(
-                                                    label = "SHA-1 Fingerprint",
-                                                    value = sha1,
-                                                    context = context
-                                                )
-                                                ModernCredentialRow(
-                                                    label = "SHA-256 Fingerprint",
-                                                    value = sha256,
-                                                    context = context
-                                                )
+                                                val buildModeLabel = if (BuildConfig.DEBUG) "Debug" else "Production Release"
+                                                val targetSdk = context.applicationInfo.targetSdkVersion
+                                                val activeAccountSummary = currentUser?.email?.takeIf { it.isNotBlank() }?.let {
+                                                    "$it (${viewModel.savedAccounts.size} saved)"
+                                                } ?: "Guest Mode (${viewModel.savedAccounts.size} saved)"
                                                 val firebaseProjectId = remember {
                                                     com.example.MenegerApplication.getFirebaseAppSafe(context)?.options?.projectId
                                                         ?: "Not configured"
                                                 }
+                                                val webClientId = remember {
+                                                    com.example.MenegerApplication.getGoogleWebClientId(context)
+                                                        .ifBlank { "Not configured" }
+                                                }
+                                                val sha1 = remember { getCertificateFingerprint(context, "SHA-1") }
+                                                val sha256 = remember { getCertificateFingerprint(context, "SHA-256") }
+
+                                                ModernCredentialRow(
+                                                    label = "App Version",
+                                                    value = "$appDisplayName v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                                                    context = context,
+                                                    tag = "app_info_version_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "Build & Security",
+                                                    value = "$buildModeLabel • Target SDK $targetSdk",
+                                                    context = context,
+                                                    tag = "app_info_build_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "Active Profile",
+                                                    value = activeAccountSummary,
+                                                    context = context,
+                                                    tag = "app_info_profile_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "Package Name",
+                                                    value = packageName,
+                                                    context = context,
+                                                    tag = "app_info_package_row"
+                                                )
                                                 ModernCredentialRow(
                                                     label = "Firebase Project ID",
                                                     value = firebaseProjectId,
-                                                    context = context
+                                                    context = context,
+                                                    tag = "app_info_project_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "Google Web Client ID",
+                                                    value = webClientId,
+                                                    context = context,
+                                                    tag = "app_info_web_client_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "SHA-1 Fingerprint",
+                                                    value = sha1,
+                                                    context = context,
+                                                    tag = "app_info_sha1_row"
+                                                )
+                                                ModernCredentialRow(
+                                                    label = "SHA-256 Fingerprint",
+                                                    value = sha256,
+                                                    context = context,
+                                                    tag = "app_info_sha256_row"
                                                 )
                                             }
                                         }
@@ -4772,7 +4828,7 @@ fun AppHeader(
 
                                         Spacer(modifier = Modifier.height(8.dp))
                                         Text(
-                                            text = "Meneger 2.0 • Personal Finance Manager",
+                                            text = "${context.getString(R.string.app_name)} • v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • ${if (BuildConfig.DEBUG) "Debug" else "Release"}",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = Color(0xFF94A3B8)
